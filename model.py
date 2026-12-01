@@ -65,6 +65,11 @@ class MiniPLEConfig:
 
     gradient_checkpointing: bool = False
 
+    # 0-based half-open middle-stack interval. Defaults preserve the reference.
+    loop_start: int = 6
+    loop_end: int = 12
+    loop_repeats: int = 1
+
     @classmethod
     def from_checkpoint(cls, config: dict) -> "MiniPLEConfig":
         if config.get("architecture_version") != 2:
@@ -92,6 +97,11 @@ class MiniPLEConfig:
             raise ValueError("head_dim must be even for RoPE")
         if len(self.attention_pattern) != self.n_layers or set(self.attention_pattern) - {"L", "G"}:
             raise ValueError("attention_pattern must contain one L or G per layer")
+        if self.loop_repeats < 1:
+            raise ValueError("loop_repeats must be >= 1")
+        # The interval matters only when looping is enabled.
+        if self.loop_repeats > 1 and not (0 <= self.loop_start < self.loop_end <= self.n_layers):
+            raise ValueError("Invalid loop interval: require 0 <= start < end <= n_layers")
         if not isinstance(self.global_nope, bool):
             raise ValueError("global_nope must be a boolean")
         if self.attn_backend not in {"auto", "flash", "sdpa"}:
@@ -305,6 +315,17 @@ class MiniPLE(nn.Module):
                 for kind in cfg.attention_pattern
             ]
         )
+        # Each entry is an index into self.blocks, not a new block/parameter.
+        # For repeats=2, blocks 7-12 execute twice as a STACK (not layerwise).
+        self.execution_plan = (
+            tuple(range(cfg.n_layers))
+            if cfg.loop_repeats == 1
+            else (
+                tuple(range(cfg.loop_start))
+                + tuple(range(cfg.loop_start, cfg.loop_end)) * cfg.loop_repeats
+                + tuple(range(cfg.loop_end, cfg.n_layers))
+            )
+        )
         self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
 
         # Shared local-causal mask for the portable SDPA fallback only.
@@ -372,12 +393,21 @@ class MiniPLE(nn.Module):
         layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
         mask = self.local_mask[:t, :t]
 
-        for index, (block, layer_ple) in enumerate(zip(self.blocks, layer_ples)):
+        # For cached inference, repeated executions need DISTINCT KV caches
+        # even though they reuse the same learned block weights.
+        if kv_cache is not None and len(kv_cache) != len(self.execution_plan):
+            raise ValueError("KV cache count must match executed block count")
+
+        for execution_index, block_index in enumerate(self.execution_plan):
+            block = self.blocks[block_index]
+            # Reuse the same layer-specific PLE for both visits: no extra params.
+            layer_ple = layer_ples[block_index]
             if self.cfg.gradient_checkpointing and self.training:
                 x = checkpoint(block, x, layer_ple, mask, use_reentrant=False)
             else:
                 x = block(x, layer_ple, mask,
-                          kv_cache[index] if kv_cache is not None else None, cache_lengths)
+                          kv_cache[execution_index] if kv_cache is not None else None,
+                          cache_lengths)
 
         hidden = self.final_norm(x).to(x.dtype)
         if cache_lengths is not None:

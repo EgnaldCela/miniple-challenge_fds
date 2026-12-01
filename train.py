@@ -176,6 +176,12 @@ def parse_args():
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.95)
     p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--loop-start", type=int, default=6,
+                   help="0-based inclusive start of the repeated stack")
+    p.add_argument("--loop-end", type=int, default=12,
+                   help="0-based exclusive end of the repeated stack")
+    p.add_argument("--loop-repeats", type=int, default=1,
+                   help="total traversals of the middle stack; 1 = no loop")
 
     p.add_argument("--eval-interval", type=int, default=250)
     p.add_argument(
@@ -512,8 +518,13 @@ def main():
         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
+        if (cfg.loop_start, cfg.loop_end, cfg.loop_repeats) != (
+                args.loop_start, args.loop_end, args.loop_repeats):
+            raise ValueError("Resume looping configuration mismatch")
     else:
-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
+        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len,
+                            loop_start=args.loop_start, loop_end=args.loop_end,
+                            loop_repeats=args.loop_repeats)
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
@@ -526,6 +537,9 @@ def main():
     )
     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
     print(f"attention layout: {cfg.attention_pattern}")
+    print(f"execution plan: {len(raw_model.execution_plan)} block calls "
+          f"on {cfg.n_layers} unique blocks; middle [{cfg.loop_start}, {cfg.loop_end}) "
+          f"repeated {cfg.loop_repeats} time(s)")
     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
     print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")
 
