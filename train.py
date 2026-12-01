@@ -227,6 +227,8 @@ def parse_args():
 
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--resume", type=Path, default=None)
+    p.add_argument("--pilot-steps", type=int, default=0,
+                   help="Engineering pilot only: stop after N updates; 0 = full training")
     return p.parse_args()
 
 
@@ -484,6 +486,8 @@ def main():
                  "log_interval", "ce_chunk_size"):
         if getattr(args, name) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    if args.pilot_steps < 0:
+        raise ValueError("--pilot-steps must be nonnegative")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     random.seed(args.seed)
@@ -791,7 +795,11 @@ def main():
                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                 model_config=asdict(cfg), schedule=schedule)
 
-    for step in range(start_step, total_steps):
+    stop_step = (
+        min(total_steps, start_step + args.pilot_steps)
+        if args.pilot_steps else total_steps
+    )
+    for step in range(start_step, stop_step):
         lr_stage = "stable" if step < stage1_steps else "decay"
         if step < mix_start_steps:
             data_stage = "L2"
@@ -943,6 +951,25 @@ def main():
                 stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder
             )
             save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+
+    if args.pilot_steps:
+        states = all_loader_states(
+            stage1_loader, decay_l3_loader, decay_l2_loader,
+            val_loader, sampled_builder
+        )
+        pilot_path = args.out_dir / "pilot_last.pt"
+        save_checkpoint(
+            pilot_path, raw_model, optimizer, stop_step - 1,
+            states, args, schedule, scaler
+        )
+        log_metrics(
+            args.out_dir, "pilot_complete",
+            step=stop_step,
+            tokens=stop_step * tokens_per_step,
+            checkpoint=str(pilot_path)
+        )
+        print(f"PILOT COMPLETE: {stop_step} updates; saved {pilot_path}")
+        return
 
     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
     final_path = args.out_dir / "final_l3_mix.pt"
