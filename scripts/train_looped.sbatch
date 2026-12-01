@@ -58,6 +58,7 @@ nvidia-smi > "$out_dir/gpu_info.txt"
   --sampled-softmax pr360 \
   --full-softmax-at-decay \
   --compile \
+  --grad-checkpointing \
   --compile-mode max-autotune-no-cudagraphs \
   --log-interval 10 \
   --eval-interval 250 \
