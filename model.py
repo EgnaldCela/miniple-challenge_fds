@@ -50,6 +50,15 @@ class MiniPLEConfig:
     rope_base: float = 10_000.0
     rms_eps: float = 1e-6
 
+    # Add n-gram parameters.
+    # Causal hashed n-gram memory (disabled by default for v2 compatibility).
+    ngram_order: int = 1                # 1 = off, 2 = bigrams, 3 = bigrams + trigrams
+    ngram_vocab_size: int = 0           # e.g., 131_071; 0 disables n-gram table
+    ngram_dim: int = 64
+    ngram_num_hashes: int = 2
+    ngram_inject: str = "ple"           # "ple" (inject in _build_ple) or "embed" (inject in x)
+    ngram_max_infer_batch: int = 128    # static buffer width for KVGenerator / CUDA Graph
+
     # auto: FlashAttention-2 on compatible CUDA, else PyTorch SDPA
     # flash: require FlashAttention-2
     # sdpa: force PyTorch SDPA
@@ -98,6 +107,19 @@ class MiniPLEConfig:
             raise ValueError("attn_backend must be one of: auto, flash, sdpa")
         if self.loss_backend not in {"auto", "torch", "liger", "chunked"}:
             raise ValueError("loss_backend must be one of: auto, torch, liger, chunked")
+        if self.ngram_order < 1:
+            raise ValueError("ngram_order must be >= 1")
+        if self.ngram_vocab_size < 0:
+            raise ValueError("ngram_vocab_size must be >= 0")
+        if (self.ngram_order > 1) != (self.ngram_vocab_size > 0):
+            raise ValueError(
+                "Enable n-grams by setting both ngram_order >= 2 and ngram_vocab_size > 0"
+            )
+        if self.ngram_vocab_size > 0:
+            if self.ngram_dim <= 0 or self.ngram_num_hashes <= 0 or self.ngram_max_infer_batch <= 0:
+                raise ValueError("ngram_dim, ngram_num_hashes, and ngram_max_infer_batch must be positive")
+            if self.ngram_inject not in {"ple", "embed"}:
+                raise ValueError("ngram_inject must be 'ple' or 'embed'")
 
 
 class RotaryEmbedding(nn.Module):
@@ -273,6 +295,67 @@ class MiniPLEBlock(nn.Module):
         x = x + self.ple(x, ple).to(x.dtype)
         return x
 
+class CausalNGramEmbedding(nn.Module):
+    """Deterministic causal multi-hash n-gram table with low-rank projection."""
+
+    def __init__(self, cfg: MiniPLEConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.ngram_order = cfg.ngram_order
+        self.ngram_vocab_size = cfg.ngram_vocab_size
+        self.num_hashes = cfg.ngram_num_hashes
+        self.pad_id = cfg.vocab_size
+
+        out_dim = (
+            cfg.n_layers * cfg.ple_dim
+            if cfg.ngram_inject == "ple"
+            else cfg.d_model
+        )
+        # Dense nn.Embedding -> routed automatically to auxiliary AdamW in MuonAdamW.
+        self.embedding = nn.Embedding(cfg.ngram_vocab_size, cfg.ngram_dim)
+        self.norm = nn.RMSNorm(cfg.ngram_dim, eps=cfg.rms_eps)
+        # 2D nn.Linear -> routed automatically to Muon in MuonAdamW.
+        self.proj = nn.Linear(cfg.ngram_dim, out_dim, bias=False)
+
+        # Deterministic odd multipliers / seeds for each (order k, hash h).
+        n_orders = cfg.ngram_order - 1
+        seeds = torch.empty((n_orders, cfg.ngram_num_hashes), dtype=torch.int64)
+        mults = torch.empty((n_orders, cfg.ngram_num_hashes), dtype=torch.int64)
+        xors = torch.empty((n_orders, cfg.ngram_num_hashes), dtype=torch.int64)
+        for oi in range(n_orders):
+            for hi in range(cfg.ngram_num_hashes):
+                idx = oi * cfg.ngram_num_hashes + hi + 1
+                seeds[oi, hi] = (0x9E3779B1 * idx) | 1
+                mults[oi, hi] = (1_000_003 + 97_531 * idx) | 1
+                xors[oi, hi] = (2_654_435_761 + 193_939 * idx) | 1
+        self.register_buffer("_seeds", seeds, persistent=False)
+        self.register_buffer("_mults", mults, persistent=False)
+        self.register_buffer("_xors", xors, persistent=False)
+
+    def forward(self, full_ids: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+        """full_ids has shape [B, T + (ngram_order - 1)] with causal left history."""
+        n = self.ngram_order
+        t = full_ids.size(1) - (n - 1)
+        acc = None
+        total_lookups = (n - 1) * self.num_hashes
+
+        for oi, k in enumerate(range(2, n + 1)):
+            start = n - k
+            for hi in range(self.num_hashes):
+                h = self._seeds[oi, hi]
+                m = self._mults[oi, hi]
+                xm = self._xors[oi, hi]
+                # Polynomial + XOR mixing in int64, safe under torch.compile(fullgraph=True).
+                acc_h = full_ids.new_full((full_ids.size(0), t), 0) + h
+                for j in range(k):
+                    tok = full_ids[:, start + j : start + j + t]
+                    acc_h = (acc_h * m + (tok + 1)) ^ (tok * xm)
+                bucket = torch.remainder(acc_h, self.ngram_vocab_size)
+                emb = self.embedding(bucket).to(dtype=target_dtype)
+                acc = emb if acc is None else acc + emb
+
+        acc = acc * (1.0 / math.sqrt(total_lookups))
+        return self.proj(self.norm(acc).to(dtype=target_dtype))
 
 class MiniPLE(nn.Module):
     """
@@ -298,6 +381,20 @@ class MiniPLE(nn.Module):
         self.ple_context_proj = nn.Linear(
             cfg.d_model, cfg.n_layers * cfg.ple_dim, bias=False
         )
+        self.ngram = (
+            CausalNGramEmbedding(cfg) if cfg.ngram_vocab_size > 0 else None
+        )
+        if self.ngram is not None:
+            # Non-persistent GPU history buffer for KVGenerator prefill/decode CUDA Graphs.
+            self.register_buffer(
+                "_ngram_cache",
+                torch.full(
+                    (cfg.ngram_max_infer_batch, cfg.ngram_order - 1),
+                    cfg.vocab_size,
+                    dtype=torch.long,
+                ),
+                persistent=False,
+            )
 
         self.blocks = nn.ModuleList(
             [
@@ -329,10 +426,12 @@ class MiniPLE(nn.Module):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def _zero_init_residual_projections(self) -> None:
-        # Residual branches start as identity paths, as in the speedrun-inspired recipe.
         for block in self.blocks:
             nn.init.zeros_(block.attn.out_proj.weight)
             nn.init.zeros_(block.mlp.fc2.weight)
+        if self.ngram is not None:
+            # Start as an exact identity perturbation at step 0.
+            nn.init.zeros_(self.ngram.proj.weight)
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
@@ -349,7 +448,33 @@ class MiniPLE(nn.Module):
                 return x.to(dtype=target_dtype)
         return x
 
-    def _build_ple(self, input_ids: torch.Tensor, token_emb: torch.Tensor) -> torch.Tensor:
+    def _prepend_ngram_history(
+        self, input_ids: torch.Tensor, cache_lengths: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        hist_len = self.cfg.ngram_order - 1
+        b = input_ids.size(0)
+        pad = input_ids.new_full((b, hist_len), self.cfg.vocab_size)
+        if cache_lengths is None:
+            # Training & validation: never touches _ngram_cache (stateless, causal).
+            return torch.cat((pad, input_ids), dim=1)
+        if b > self._ngram_cache.size(0):
+            raise ValueError(
+                f"batch_size {b} exceeds ngram_max_infer_batch={self._ngram_cache.size(0)}"
+            )
+        # GPU-only branchless reset when KVGenerator calls self.lengths.zero_().
+        is_start = (cache_lengths == 0).unsqueeze(1)
+        hist = torch.where(is_start, pad, self._ngram_cache[:b])
+        full_ids = torch.cat((hist, input_ids), dim=1)
+        # Static-address in-place update: compatible with torch.compile + CUDAGraph.
+        self._ngram_cache[:b].copy_(full_ids[:, -hist_len:])
+        return full_ids
+
+    def _build_ple(
+        self,
+        input_ids: torch.Tensor,
+        token_emb: torch.Tensor,
+        ngram_ple: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         b, t = input_ids.shape
         static = self.ple_embedding(input_ids).to(dtype=token_emb.dtype).view(
             b, t, self.cfg.n_layers, self.cfg.ple_dim
@@ -357,7 +482,10 @@ class MiniPLE(nn.Module):
         contextual = self.ple_context_proj(self.ple_context_norm(token_emb)).view(
             b, t, self.cfg.n_layers, self.cfg.ple_dim
         )
-        return (static + contextual) * (1.0 / math.sqrt(2.0))
+        ple = (static + contextual) * (1.0 / math.sqrt(2.0))
+        if ngram_ple is not None:
+            ple = ple + ngram_ple.view(b, t, self.cfg.n_layers, self.cfg.ple_dim)
+        return ple
 
     def _decoder(self, input_ids: torch.Tensor, kv_cache=None, cache_lengths=None) -> torch.Tensor:
         _, t = input_ids.shape
@@ -368,8 +496,17 @@ class MiniPLE(nn.Module):
 
         token_emb = self._cast_embedding_activation(self.token_embedding(input_ids))
         x = token_emb * math.sqrt(self.cfg.d_model)
-        # Split once so backward assembles layer gradients together.
-        layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
+
+        ngram_ple = None
+        if self.ngram is not None:
+            full_ids = self._prepend_ngram_history(input_ids, cache_lengths)
+            ngram_out = self.ngram(full_ids, token_emb.dtype)
+            if self.cfg.ngram_inject == "ple":
+                ngram_ple = ngram_out
+            else:
+                x = x + ngram_out
+
+        layer_ples = self._build_ple(input_ids, token_emb, ngram_ple=ngram_ple).unbind(dim=2)
         mask = self.local_mask[:t, :t]
 
         for index, (block, layer_ple) in enumerate(zip(self.blocks, layer_ples)):
@@ -524,6 +661,27 @@ class MiniPLE(nn.Module):
         logits = F.linear(hidden, self.token_embedding.weight)
         return {"loss": loss, "logits": logits}
 
+    def parameter_inventory(self) -> dict[str, int]:
+        unique_all = {id(p): p for p in self.parameters()}
+        total = sum(p.numel() for p in unique_all.values())
+        trainable = sum(p.numel() for p in unique_all.values() if p.requires_grad)
+        ngram_params = (
+            sum(p.numel() for p in self.ngram.parameters()) if self.ngram is not None else 0
+        )
+        # Active parameters per token: exclude non-accessed rows of lookup tables.
+        inactive_embed = (self.cfg.vocab_size - 1) * (self.cfg.n_layers * self.cfg.ple_dim)
+        if self.ngram is not None:
+            lookups = (self.cfg.ngram_order - 1) * self.cfg.ngram_num_hashes
+            inactive_embed += max(0, self.cfg.ngram_vocab_size - lookups) * self.cfg.ngram_dim
+        buffer_bytes = sum(b.numel() * b.element_size() for b in self.buffers())
+        return {
+            "total_parameters": total,
+            "trainable_parameters": trainable,
+            "deployed_parameters": total,
+            "ngram_parameters": ngram_params,
+            "active_parameters_per_token": total - inactive_embed,
+            "parameter_free_buffer_bytes": buffer_bytes,
+        }
 
 if __name__ == "__main__":
     model = MiniPLE()

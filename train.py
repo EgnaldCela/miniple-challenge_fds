@@ -221,6 +221,14 @@ def parse_args():
 
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--resume", type=Path, default=None)
+    
+    # Track A: optional causal n-gram memory and PLE dimension for iso-param ablations.
+    p.add_argument("--ple-dim", type=int, default=64)
+    p.add_argument("--ngram-order", type=int, default=1)
+    p.add_argument("--ngram-vocab-size", type=int, default=0)
+    p.add_argument("--ngram-dim", type=int, default=64)
+    p.add_argument("--ngram-hashes", type=int, default=2)
+    p.add_argument("--ngram-inject", choices=["ple", "embed"], default="ple")
     return p.parse_args()
 
 
@@ -505,20 +513,56 @@ def main():
     prepared_files = meta.get("files", {})
     ckpt = None
     if args.resume is not None:
-        # Check optimizer format before constructing the model.
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         if ckpt.get("optimizer", {}).get("muon_version") != 1:
             raise ValueError("Resume requires a MuonAdamW v1 checkpoint")
         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
+        for cli_name, cfg_name in (
+            ("ple_dim", "ple_dim"),
+            ("ngram_order", "ngram_order"),
+            ("ngram_vocab_size", "ngram_vocab_size"),
+            ("ngram_dim", "ngram_dim"),
+            ("ngram_hashes", "ngram_num_hashes"),
+            ("ngram_inject", "ngram_inject"),
+        ):
+            if getattr(args, cli_name) != getattr(cfg, cfg_name):
+                raise ValueError(
+                    f"Resume architecture mismatch for --{cli_name.replace('_', '-')}: "
+                    f"checkpoint={getattr(cfg, cfg_name)}, cli={getattr(args, cli_name)}"
+                )
     else:
-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
+        cfg = MiniPLEConfig(
+            vocab_size=vocab_size,
+            max_seq_len=args.seq_len,
+            ple_dim=args.ple_dim,
+            ngram_order=args.ngram_order,
+            ngram_vocab_size=args.ngram_vocab_size,
+            ngram_dim=args.ngram_dim,
+            ngram_num_hashes=args.ngram_hashes,
+            ngram_inject=args.ngram_inject,
+        )
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
     cfg.ce_chunk_size = args.ce_chunk_size
     raw_model = MiniPLE(cfg).to(device)
+    inv = raw_model.parameter_inventory()
+    in_band = 131_846_415 <= inv["total_parameters"] <= 161_145_617
+    print(
+        f"parameters: total={inv['total_parameters']:,} "
+        f"(trainable={inv['trainable_parameters']:,}, "
+        f"ngram={inv['ngram_parameters']:,}, "
+        f"active/tok={inv['active_parameters_per_token']:,}, "
+        f"buffers={inv['parameter_free_buffer_bytes'] / 1024:.1f} KiB, "
+        f"protocol_band={'OK' if in_band else 'OUT_OF_BAND'})"
+    )
+    if cfg.ngram_vocab_size > 0:
+        print(
+            f"n-gram memory: order={cfg.ngram_order}, vocab={cfg.ngram_vocab_size:,}, "
+            f"dim={cfg.ngram_dim}, hashes={cfg.ngram_num_hashes}, inject={cfg.ngram_inject}"
+        )
     print(f"device: {device}; autocast dtype: {dtype}")
     print(
         f"trainable parameters: {raw_model.num_parameters():,} "
@@ -775,7 +819,8 @@ def main():
     log_metrics(args.out_dir, "start", step=start_step, total_steps=total_steps,
                 resume=str(args.resume) if args.resume else None,
                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-                model_config=asdict(cfg), schedule=schedule)
+                model_config=asdict(cfg), schedule=schedule,
+                parameter_inventory=inv)
 
     for step in range(start_step, total_steps):
         lr_stage = "stable" if step < stage1_steps else "decay"
