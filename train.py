@@ -201,7 +201,7 @@ def parse_args():
     p.add_argument(
         "--sampled-softmax",
         choices=["pr360", "off"],
-        default="pr360",
+        default="off",
         help="Training-only shared-negative sampled softmax; validation always uses full vocabulary",
     )
     p.add_argument(

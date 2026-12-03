@@ -306,6 +306,9 @@ class MiniPLE(nn.Module):
             ]
         )
         self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
+        self.mtp_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
+        self.mtp_proj = nn.Linear(cfg.d_model * 2, cfg.d_model, bias=False)
+        self.mtp_out_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
 
         # Shared local-causal mask for the portable SDPA fallback only.
         idx = torch.arange(cfg.max_seq_len)
@@ -333,6 +336,7 @@ class MiniPLE(nn.Module):
         for block in self.blocks:
             nn.init.zeros_(block.attn.out_proj.weight)
             nn.init.zeros_(block.mlp.fc2.weight)
+        nn.init.zeros_(self.mtp_proj.weight)
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
@@ -498,26 +502,37 @@ class MiniPLE(nn.Module):
 
         loss = None
         if targets is not None:
-            flat_h = hidden.reshape(-1, self.cfg.d_model)
-            if sampled_candidates is not None:
-                if sampled_targets is None:
-                    raise ValueError("sampled_targets is required with sampled_candidates")
-                if sampled_candidates.ndim != 1:
-                    raise ValueError("sampled_candidates must be a 1-D tensor")
-                flat_y = sampled_targets.reshape(-1)
-                if flat_y.numel() != flat_h.size(0):
-                    raise ValueError("sampled_targets must have one label per hidden row")
-                # Gather candidate rows from the tied input/output embedding.
-                # Keep the temporary small while gradients scatter to FP32 weights.
-                sampled_weight = self.token_embedding.weight.index_select(
-                    0, sampled_candidates
-                )
-                if hidden.dtype in {torch.float16, torch.bfloat16}:
-                    sampled_weight = sampled_weight.to(dtype=hidden.dtype)
-                loss = self._linear_ce(flat_h, flat_y, weight=sampled_weight)
-            else:
+            d = self.cfg.d_model
+
+            if not self.training or not torch.is_grad_enabled():
+                flat_h = hidden.reshape(-1, d)
                 flat_y = targets.reshape(-1)
                 loss = self._linear_ce(flat_h, flat_y)
+                if not return_logits:
+                    return loss
+
+            token_emb = self._cast_embedding_activation(self.token_embedding(input_ids))
+            
+          
+            h_trunk_aligned = hidden[:, :-1]
+            next_emb_aligned = token_emb[:, 1:]
+            
+         
+            mtp_input = torch.cat([self.mtp_norm(h_trunk_aligned), next_emb_aligned], dim=-1)
+            h_mtp = self.mtp_out_norm(self.mtp_proj(mtp_input))
+            
+            h_ntp_soft = h_trunk_aligned + 0.3 * (h_mtp.detach() - h_mtp)
+            
+            y_ntp = targets[:, :-1].reshape(-1)
+            y_mtp = targets[:, 1:].reshape(-1)
+            
+            flat_h_ntp = h_ntp_soft.reshape(-1, d)
+            flat_h_mtp = h_mtp.reshape(-1, d)
+            loss_ntp = self._linear_ce(flat_h_ntp, y_ntp)
+            loss_mtp = self._linear_ce(flat_h_mtp, y_mtp)
+            
+            loss = loss_ntp + 0.3 * loss_mtp
+            
             if not return_logits:
                 return loss
 
