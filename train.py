@@ -194,6 +194,24 @@ def parse_args():
 
     p.add_argument("--attn", choices=["auto", "flash", "sdpa"], default="auto")
     p.add_argument(
+        "--attn-type",
+        choices=["softmax_sink", "adasplash"],
+        default="softmax_sink",
+        help="Attention activation: baseline softmax+sink or alpha-entmax (AdaSplash)",
+    )
+    p.add_argument(
+        "--entmax-alpha", type=float, default=1.5,
+        help="alpha-entmax sparsity parameter in (1.0, 2.0]; used with --attn-type adasplash",
+    )
+    p.add_argument(
+        "--entmax-n-iter", type=int, default=3,
+        help="Halley-bisection iterations; alpha > 1.5 requires at least 5",
+    )
+    p.add_argument(
+        "--adasplash-global-only", action="store_true",
+        help="Use alpha-entmax only on global layers; keep softmax+sink on local layers",
+    )
+    p.add_argument(
         "--loss-backend",
         choices=["auto", "torch", "liger", "chunked"],
         default="auto",
@@ -503,6 +521,13 @@ def main():
     decay_tokens = int(meta["decay_tokens"] if args.decay_tokens is None else args.decay_tokens)
 
     prepared_files = meta.get("files", {})
+    if args.entmax_n_iter < 1:
+        raise ValueError("--entmax-n-iter must be >= 1")
+    if args.attn_type == "adasplash" and not (1.0 < args.entmax_alpha <= 2.0):
+        raise ValueError("--entmax-alpha must be in (1.0, 2.0]")
+    if args.attn_type == "adasplash" and args.entmax_alpha > 1.5 and args.entmax_n_iter < 5:
+        raise ValueError("--entmax-alpha > 1.5 requires --entmax-n-iter >= 5")
+
     ckpt = None
     if args.resume is not None:
         # Check optimizer format before constructing the model.
@@ -512,8 +537,28 @@ def main():
         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
+        # The architecture is stored in the checkpoint. Reject contradictory
+        # CLI flags instead of silently ignoring them.
+        for key, requested in (
+            ("attn_type", args.attn_type),
+            ("entmax_alpha", args.entmax_alpha),
+            ("entmax_n_iter", args.entmax_n_iter),
+            ("adasplash_global_only", args.adasplash_global_only),
+        ):
+            if getattr(cfg, key) != requested:
+                raise ValueError(
+                    f"Resume attention-config mismatch for {key}: "
+                    f"checkpoint={getattr(cfg, key)!r}, requested={requested!r}"
+                )
     else:
-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
+        cfg = MiniPLEConfig(
+            vocab_size=vocab_size,
+            max_seq_len=args.seq_len,
+            attn_type=args.attn_type,
+            entmax_alpha=args.entmax_alpha,
+            entmax_n_iter=args.entmax_n_iter,
+            adasplash_global_only=args.adasplash_global_only,
+        )
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
@@ -527,7 +572,18 @@ def main():
     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
     print(f"attention layout: {cfg.attention_pattern}")
     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
-    print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")
+    print(
+        f"attention activation: {cfg.attn_type}"
+        + (f" (alpha={cfg.entmax_alpha}, n_iter={cfg.entmax_n_iter}, "
+           f"global_only={cfg.adasplash_global_only})"
+           if cfg.attn_type == "adasplash" else "")
+    )
+    sink_params = sum(
+        block.attn.sink_logits.numel()
+        for block in raw_model.blocks
+        if block.attn.sink_logits is not None
+    )
+    print(f"learned attention sinks: {sink_params} logits")
 
     optimizer = make_optimizer(raw_model, args, device)
     scaler = torch.amp.GradScaler(
@@ -647,6 +703,10 @@ def main():
         "decay_data": "l3_mix",
         "decay_required_tokens": required_tokens,
         "dtype": str(dtype),
+        "attn_type": cfg.attn_type,
+        "entmax_alpha": cfg.entmax_alpha,
+        "entmax_n_iter": cfg.entmax_n_iter,
+        "adasplash_global_only": cfg.adasplash_global_only,
     }
 
     print(f"effective tokens/update: {tokens_per_step:,}")
@@ -734,6 +794,20 @@ def main():
                     f"Resume peak-LR mismatch: checkpoint={ckpt_lr}, current={schedule['lr']}. "
                     "Keep --lr unchanged when resuming/branching."
                 )
+            # Checkpoints without these keys predate the AdaSplash option; fall
+            # back to the checkpoint's model_config (already validated above).
+            for key in (
+                "attn_type",
+                "entmax_alpha",
+                "entmax_n_iter",
+                "adasplash_global_only",
+            ):
+                previous = ckpt_schedule.get(key, getattr(cfg, key))
+                if previous != schedule[key]:
+                    raise ValueError(
+                        f"Resume attention-config mismatch for {key}: "
+                        f"checkpoint={previous!r}, current={schedule[key]!r}"
+                    )
         start_step = int(ckpt["step"]) + 1
         restore_loader_states(
             ckpt.get("loader_states", {}),

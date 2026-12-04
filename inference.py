@@ -28,6 +28,11 @@ class KVGenerator:
             raise ValueError("Invalid batch_size, prefill_chunk_size, temperature, top_k, or top_p")
         if model.cfg.head_dim % 16:
             raise ValueError("Cached FlashAttention RoPE requires head_dim divisible by 16")
+        if any(getattr(block.attn, "use_adasplash", False) for block in model.blocks):
+            raise ValueError(
+                "KVGenerator does not implement cached AdaSplash decoding; "
+                "use the full-sequence loss/benchmark evaluators instead."
+            )
         self.model = model
         self.batch_size = batch_size
         self.temperature = temperature

@@ -15,6 +15,7 @@ from attention_sinks import (
     flash_attention_with_sink,
     sdpa_attention_with_sink,
 )
+from adasplash_attn import adasplash_attention
 
 try:
     from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
@@ -42,6 +43,16 @@ class MiniPLEConfig:
     local_window: int = 256
     attention_pattern: str = "GGLLLGLLLGLLLGLLLG"
     global_nope: bool = True  # Local layers keep RoPE; global layers omit it.
+
+    # Attention activation. "softmax_sink" is the supplied baseline (dense
+    # softmax plus one learned zero-value sink per head). "adasplash" replaces
+    # softmax with alpha-entmax and therefore removes the sink on those layers.
+    # adasplash_global_only keeps softmax+sink on local/windowed layers, which
+    # follows the AdaSplash paper's ModernBERT setting.
+    attn_type: str = "softmax_sink"
+    entmax_alpha: float = 1.5
+    entmax_n_iter: int = 3
+    adasplash_global_only: bool = False
 
     # Gemma-4-inspired per-layer token memory.
     ple_dim: int = 64
@@ -98,6 +109,18 @@ class MiniPLEConfig:
             raise ValueError("attn_backend must be one of: auto, flash, sdpa")
         if self.loss_backend not in {"auto", "torch", "liger", "chunked"}:
             raise ValueError("loss_backend must be one of: auto, torch, liger, chunked")
+        if self.attn_type not in {"softmax_sink", "adasplash"}:
+            raise ValueError("attn_type must be one of: softmax_sink, adasplash")
+        if not math.isfinite(self.entmax_alpha) or not (1.0 < self.entmax_alpha <= 2.0):
+            raise ValueError("entmax_alpha must be finite and in (1.0, 2.0]")
+        if self.entmax_n_iter < 1:
+            raise ValueError("entmax_n_iter must be >= 1")
+        if self.attn_type == "adasplash" and self.entmax_alpha > 1.5 and self.entmax_n_iter < 5:
+            raise ValueError(
+                "entmax_alpha > 1.5 requires entmax_n_iter >= 5 with the Halley solver"
+            )
+        if not isinstance(self.adasplash_global_only, bool):
+            raise ValueError("adasplash_global_only must be a boolean")
 
 
 class RotaryEmbedding(nn.Module):
@@ -130,6 +153,10 @@ class GQAAttention(nn.Module):
         self.cfg = cfg
         self.is_local = is_local
         self.kv_repeat = cfg.n_heads // cfg.n_kv_heads
+        self.use_adasplash = (
+            cfg.attn_type == "adasplash"
+            and (not cfg.adasplash_global_only or not is_local)
+        )
 
         self.norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
         self.q_width = cfg.n_heads * cfg.head_dim
@@ -148,7 +175,11 @@ class GQAAttention(nn.Module):
             RotaryEmbedding(cfg.head_dim, cfg.max_seq_len, cfg.rope_base)
             if is_local or not cfg.global_nope else None
         )
-        self.sink_logits = nn.Parameter(torch.zeros(cfg.n_heads))
+        # Alpha-entmax produces exact zeros and has no normalizing sink. Do not
+        # allocate an unused learned sink on layers that use it.
+        self.sink_logits = (
+            None if self.use_adasplash else nn.Parameter(torch.zeros(cfg.n_heads))
+        )
 
         self.out_proj = nn.Linear(self.q_width, cfg.d_model, bias=False)
 
@@ -186,6 +217,11 @@ class GQAAttention(nn.Module):
         q = self.q_norm(q).to(v.dtype)
         k = self.k_norm(k).to(v.dtype)
         if kv_cache is not None:
+            if self.use_adasplash:
+                raise RuntimeError(
+                    "Cached decoding is not implemented for AdaSplash attention; "
+                    "train/evaluate this checkpoint with the full forward pass."
+                )
             out = cached_attention_with_sink(
                 q, k, v, kv_cache[0], kv_cache[1], cache_lengths, self.sink_logits,
                 window_left=self.cfg.local_window - 1 if self.is_local else -1,
@@ -197,6 +233,17 @@ class GQAAttention(nn.Module):
         if self.rope is not None:
             q = self.rope(q)
             k = self.rope(k)
+
+        if self.use_adasplash:
+            window_left = self.cfg.local_window - 1 if self.is_local else -1
+            out = adasplash_attention(
+                q, k, v,
+                alpha=self.cfg.entmax_alpha,
+                n_iter=self.cfg.entmax_n_iter,
+                window_left=window_left,
+                dropout_p=self.cfg.dropout if self.training else 0.0,
+            )
+            return self.out_proj(out.reshape(b, t, self.q_width))
 
         if self._use_flash(q):
             # FlashAttention supports GQA without physically duplicating K/V heads.
@@ -280,7 +327,8 @@ class MiniPLE(nn.Module):
 
     Global layers: 1, 2, 6, 10, 14, 18; all other layers are local.
     Local layers use RoPE; global layers default to NoPE.
-    Every attention head has a learned zero-value softmax sink.
+    Baseline attention heads have a learned zero-value softmax sink; layers
+    configured with attn_type="adasplash" use alpha-entmax and no sink.
     The output head is tied to the token embedding.
     """
 
