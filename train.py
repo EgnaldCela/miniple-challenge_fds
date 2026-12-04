@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
+import torch._dynamo
 
 from model import MiniPLE, MiniPLEConfig
 from muon import MuonAdamW
@@ -264,6 +265,10 @@ def autocast_context(device: torch.device, dtype: torch.dtype):
 
 def make_optimizer(model: nn.Module, args, device: torch.device):
     """Muon for hidden matrices; fused auxiliary AdamW for embeddings/norms."""
+    if args.compile:
+        torch._dynamo.config.recompile_limit = max(
+            torch._dynamo.config.recompile_limit, 32
+        )
     opt = MuonAdamW(
         model, lr=args.lr, muon_lr=args.muon_lr,
         weight_decay=args.weight_decay, betas=(args.beta1, args.beta2),
