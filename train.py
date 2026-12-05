@@ -216,6 +216,20 @@ def parse_args():
     )
     p.add_argument("--grad-checkpointing", action="store_true")
     p.add_argument("--ce-chunk-size", type=int, default=2048)
+    p.add_argument(
+        "--ffn-type",
+        choices=["relu2", "swiglu"],
+        default=None,
+        help="Feed-forward block (default relu2). On resume, an explicit value must "
+             "match the checkpoint.",
+    )
+    p.add_argument(
+        "--d-ff",
+        type=int,
+        default=None,
+        help="FFN hidden width; for swiglu this is the width of each input projection. "
+             "Use --d-ff 2048 with swiglu for the iso-parameter 146,496,016-parameter swap.",
+    )
     p.add_argument("--device", default="auto", help="auto, cuda, mps, cpu, cuda:0, ...")
     p.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
 
@@ -510,10 +524,29 @@ def main():
         if ckpt.get("optimizer", {}).get("muon_version") != 1:
             raise ValueError("Resume requires a MuonAdamW v1 checkpoint")
         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
+        if args.ffn_type is not None and cfg.ffn_type != args.ffn_type:
+            raise ValueError(
+                f"Resume FFN type mismatch: checkpoint={cfg.ffn_type}, "
+                f"--ffn-type={args.ffn_type}"
+            )
+        if args.d_ff is not None and cfg.d_ff != args.d_ff:
+            raise ValueError(
+                f"Resume FFN width mismatch: checkpoint={cfg.d_ff}, --d-ff={args.d_ff}"
+            )
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
     else:
         cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
+        if args.ffn_type == "swiglu" and args.d_ff is None:
+            raise ValueError(
+                "--ffn-type swiglu requires --d-ff; use 2048 for the iso-parameter "
+                "146,496,016-parameter model (baseline ReLU2 uses d_ff=3072)."
+            )
+        if args.ffn_type is not None:
+            cfg.ffn_type = args.ffn_type
+        if args.d_ff is not None:
+            cfg.d_ff = args.d_ff
+        cfg.validate()
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
@@ -525,6 +558,7 @@ def main():
         f"({raw_model.num_parameters()/1e6:.3f}M)"
     )
     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
+    print(f"feed-forward: {cfg.ffn_type}; d_ff={cfg.d_ff}")
     print(f"attention layout: {cfg.attention_pattern}")
     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
     print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")

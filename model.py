@@ -35,6 +35,9 @@ class MiniPLEConfig:
     n_layers: int = 18
     d_model: int = 640
     d_ff: int = 3_072
+    # "relu2" is the baseline block. "swiglu" uses separate gate/up/down
+    # projections; d_ff is then the width of each input projection.
+    ffn_type: str = "relu2"
 
     n_heads: int = 8
     n_kv_heads: int = 2
@@ -84,6 +87,8 @@ class MiniPLEConfig:
                      "ple_dim", "ce_chunk_size"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
+        if self.ffn_type not in {"relu2", "swiglu"}:
+            raise ValueError("ffn_type must be one of: relu2, swiglu")
         if self.n_heads * self.head_dim > self.d_model:
             raise ValueError("attention inner width must not exceed d_model in this repo")
         if self.n_heads % self.n_kv_heads != 0:
@@ -236,6 +241,25 @@ class ReLU2MLP(nn.Module):
         return self.fc2(h)
 
 
+class SwiGLUMLP(nn.Module):
+    """Gated SiLU feed-forward block: (SiLU(x W_gate) * x W_up) W_down.
+
+    The gate and up projections stay separate so Muon orthogonalizes each
+    matrix independently instead of treating a fused projection as one update.
+    """
+
+    def __init__(self, cfg: MiniPLEConfig):
+        super().__init__()
+        self.norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
+        self.gate_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
+        self.up_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
+        self.down_proj = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        return self.down_proj(F.silu(self.gate_proj(h)) * self.up_proj(h))
+
+
 class PLEInjection(nn.Module):
     """Gemma-4-inspired gated injection of a layer-specific token embedding."""
 
@@ -257,7 +281,7 @@ class MiniPLEBlock(nn.Module):
     def __init__(self, cfg: MiniPLEConfig, is_local: bool):
         super().__init__()
         self.attn = GQAAttention(cfg, is_local=is_local)
-        self.mlp = ReLU2MLP(cfg)
+        self.mlp = SwiGLUMLP(cfg) if cfg.ffn_type == "swiglu" else ReLU2MLP(cfg)
         self.ple = PLEInjection(cfg)
 
     def forward(
@@ -282,6 +306,8 @@ class MiniPLE(nn.Module):
     Local layers use RoPE; global layers default to NoPE.
     Every attention head has a learned zero-value softmax sink.
     The output head is tied to the token embedding.
+    The feed-forward block defaults to ReLU2; cfg.ffn_type="swiglu" selects
+    the gated SiLU variant (use d_ff=2048 to keep the baseline parameter count).
     """
 
     def __init__(self, cfg: Optional[MiniPLEConfig] = None):
@@ -332,7 +358,10 @@ class MiniPLE(nn.Module):
         # Residual branches start as identity paths, as in the speedrun-inspired recipe.
         for block in self.blocks:
             nn.init.zeros_(block.attn.out_proj.weight)
-            nn.init.zeros_(block.mlp.fc2.weight)
+            if isinstance(block.mlp, SwiGLUMLP):
+                nn.init.zeros_(block.mlp.down_proj.weight)
+            else:
+                nn.init.zeros_(block.mlp.fc2.weight)
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
