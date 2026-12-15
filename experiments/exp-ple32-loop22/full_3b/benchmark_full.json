@@ -1,0 +1,50 @@
+{
+  "checkpoint": "experiments/exp-ple32-loop22/full_3b/final_l3_mix.pt",
+  "step": 18310,
+  "zero_shot": true,
+  "limit": null,
+  "dataset_revisions": {
+    "Rowan/hellaswag": "218ec52e09a7e7462a5400043bb9a69a41d06b76",
+    "baber/piqa": "142f6d7367fd9877f0fb3b5734ea6a545f54cdd1",
+    "allenai/ai2_arc": "210d026faf9955653af8916fad021475a3f00453"
+  },
+  "truncated_requests": 0,
+  "results": {
+    "hellaswag": {
+      "name": "hellaswag",
+      "alias": "hellaswag",
+      "sample_len": 10042,
+      "acc,none": 0.30561641107349136,
+      "acc_stderr,none": 0.004597265399568891,
+      "acc_norm,none": 0.3434574785899223,
+      "acc_norm_stderr,none": 0.0047389206247244785
+    },
+    "piqa": {
+      "name": "piqa",
+      "alias": "piqa",
+      "sample_len": 1838,
+      "acc,none": 0.6463547334058759,
+      "acc_stderr,none": 0.011154877708188743,
+      "acc_norm,none": 0.6354733405875952,
+      "acc_norm_stderr,none": 0.011229456510295745
+    },
+    "arc_easy": {
+      "name": "arc_easy",
+      "alias": "arc_easy",
+      "sample_len": 2376,
+      "acc,none": 0.5492424242424242,
+      "acc_stderr,none": 0.010209906101011159,
+      "acc_norm,none": 0.4941077441077441,
+      "acc_norm_stderr,none": 0.010259071083844213
+    },
+    "arc_challenge": {
+      "name": "arc_challenge",
+      "alias": "arc_challenge",
+      "sample_len": 1172,
+      "acc,none": 0.22610921501706485,
+      "acc_stderr,none": 0.012224202097063337,
+      "acc_norm,none": 0.2508532423208191,
+      "acc_norm_stderr,none": 0.012668198621315347
+    }
+  }
+}
