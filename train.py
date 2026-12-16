@@ -232,6 +232,11 @@ def parse_args():
 
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--resume", type=Path, default=None)
+    p.add_argument(
+        "--allow-softmax-cooldown-ablation",
+        action="store_true",
+        help="Permit disabling forced full softmax only at the cooldown boundary",
+    )
     p.add_argument("--pilot-steps", type=int, default=0,
                    help="Engineering pilot only: stop after N updates; 0 = full training")
     return p.parse_args()
@@ -734,9 +739,28 @@ def main():
                 )
             if ckpt_schedule.get("sampled_softmax", "off") != args.sampled_softmax:
                 raise ValueError("Resume sampled-softmax mode mismatch; keep the loss schedule unchanged")
+            if args.allow_softmax_cooldown_ablation:
+                valid_ablation = (
+                    sampled_builder is not None
+                    and ckpt_schedule.get("full_softmax_at_decay", True) is True
+                    and args.full_softmax_at_decay is False
+                    and int(ckpt["step"]) + 1 == stage1_steps
+                )
+                if not valid_ablation:
+                    raise ValueError(
+                        "Softmax cooldown ablation is permitted only when "
+                        "branching from the original full-softmax schedule "
+                        "at the exact stage-1 boundary"
+                    )
+                print("A14: intentionally delaying full-softmax cooldown transition")
+
             if (sampled_builder is not None
-                    and ckpt_schedule.get("full_softmax_at_decay", True) != args.full_softmax_at_decay):
-                raise ValueError("Resume full-softmax-at-decay mismatch; keep the loss schedule unchanged")
+                    and ckpt_schedule.get("full_softmax_at_decay", True) != args.full_softmax_at_decay
+                    and not args.allow_softmax_cooldown_ablation):
+                raise ValueError(
+                    "Resume full-softmax-at-decay mismatch; "
+                    "keep the loss schedule unchanged"
+                )
             if (ckpt_schedule.get("data_mix_patterns") != schedule["data_mix_patterns"]
                     and int(ckpt["step"]) + 1 > mix_start_steps):
                 raise ValueError("Cannot change the data-mixture schedule after the mix has started")
