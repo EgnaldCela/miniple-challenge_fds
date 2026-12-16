@@ -222,6 +222,7 @@ def parse_args():
 
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--resume", type=Path, default=None)
+    p.add_argument("--pilot-steps", type=int, default=None, help="Stop after N cumulative updates, preserving the full schedule")
     
     # Track A: optional causal n-gram memory and PLE dimension for iso-param ablations.
     p.add_argument("--ple-dim", type=int, default=64)
@@ -827,7 +828,11 @@ def main():
                 model_config=asdict(cfg), schedule=schedule,
                 parameter_inventory=inv)
 
-    for step in range(start_step, total_steps):
+    stop_step = total_steps if args.pilot_steps is None else args.pilot_steps
+    if not start_step < stop_step <= total_steps:
+        raise ValueError("Invalid pilot stopping point or resume step")
+
+    for step in range(start_step, stop_step):
         lr_stage = "stable" if step < stage1_steps else "decay"
         if step < mix_start_steps:
             data_stage = "L2"
@@ -979,6 +984,14 @@ def main():
                 stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder
             )
             save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+
+    if args.pilot_steps is not None:
+        states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
+        pilot_path = args.out_dir / "pilot_last.pt"
+        save_checkpoint(pilot_path, raw_model, optimizer, stop_step - 1, states, args, schedule, scaler)
+        print(f"PILOT COMPLETE: {stop_step} updates; saved {pilot_path}")
+        log_metrics(args.out_dir, "pilot_complete", step=stop_step, tokens=stop_step * tokens_per_step, checkpoint=str(pilot_path))
+        return
 
     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
     final_path = args.out_dir / "final_l3_mix.pt"
