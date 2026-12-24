@@ -102,6 +102,19 @@ GPU_ID=0 OUT_DIR=runs/my_baseline_3b bash scripts/train.sh
 
 Defaults: random initialization, seed 1337, 20 sequences per microbatch, four accumulation steps, 2048-token context, Muon plus AdamW, BF16, FlashAttention, Liger, compiled execution, and the 3B schedule. The historical run took about 11 hours after setup; hardware load, compilation, and storage affect this. First-use compilation takes time. Use a persistent session such as the course job scheduler or `tmux` for a long run.
 
+The launcher also exposes the optional alpha-entmax (AdaSplash) attention experiment:
+
+```bash
+# Candidate: alpha-entmax on every layer (removes the 144 sink parameters).
+GPU_ID=0 OUT_DIR=runs/adasplash_a15 ATTN_TYPE=adasplash bash scripts/train.sh
+
+# Ablation: alpha-entmax only on global layers, softmax+sink on local layers
+# (the setting used for ModernBERT in the AdaSplash paper).
+GPU_ID=0 OUT_DIR=runs/adasplash_global ATTN_TYPE=adasplash ADASPLASH_GLOBAL_ONLY=1 bash scripts/train.sh
+```
+
+`ATTN_TYPE` defaults to `softmax_sink`, so existing baseline commands are unchanged. `ENTMAX_ALPHA` (default `1.5`) must be in `(1.0, 2.0]`; `ENTMAX_N_ITER` (default `3`) controls the hybrid Halley-bisection iterations. With this Halley solver, an alpha above `1.5` requires `ENTMAX_N_ITER >= 5` (the trainer rejects the combination otherwise). The new options are also accepted directly by `train.py`. Resume a candidate run with the same `ATTN_TYPE`/`ADASPLASH_GLOBAL_ONLY` values; `train.py` rejects a mismatch with the checkpoint. Cached generation (`scripts/generate.py`) is not implemented for AdaSplash checkpoints; the frozen loss scorer and the four multiple-choice benchmarks use the full forward pass and work unchanged.
+
 The launcher refuses to overwrite an existing run and waits if the selected GPU has a compute process. It does not reserve the GPU against another simultaneous launcher; follow the allocation system. An output-directory lock only protects that one directory.
 
 Inspect and plot a run:
