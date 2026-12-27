@@ -10,6 +10,15 @@ stage1_tokens="${STAGE1_TOKENS:-2100000000}"
 decay_tokens="${DECAY_TOKENS:-900000000}"
 mix_start_tokens="${MIX_START_TOKENS:-1500000000}"
 warmup_tokens="${WARMUP_TOKENS:-10000000}"
+# Optional architecture override. Both must be set together for SwiGLU:
+#   FFN_TYPE=swiglu D_FF=2048 -> iso-parameter 146,496,016-parameter model.
+ffn_options=()
+if [[ -n "${FFN_TYPE:-}" ]]; then
+  ffn_options+=(--ffn-type "$FFN_TYPE")
+fi
+if [[ -n "${D_FF:-}" ]]; then
+  ffn_options+=(--d-ff "$D_FF")
+fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-4}"
 export PYTHONUNBUFFERED=1
@@ -68,5 +77,5 @@ printf '%s\n' training >"$out_dir/status"
   --sampled-softmax pr360 --full-softmax-at-decay \
   --compile --compile-mode max-autotune-no-cudagraphs \
   --log-interval 10 --eval-interval 250 --eval-sequences 128 --save-interval 1000 --seed 1337 \
-  "$@" 2>&1 | tee -a "$out_dir/train.log"
+  "${ffn_options[@]}" "$@" 2>&1 | tee -a "$out_dir/train.log"
 printf '%s\n' complete >"$out_dir/status"
