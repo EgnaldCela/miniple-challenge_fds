@@ -35,9 +35,6 @@ class MiniPLEConfig:
     n_layers: int = 18
     d_model: int = 640
     d_ff: int = 3_072
-    # "relu2" is the baseline block. "swiglu" uses separate gate/up/down
-    # projections; d_ff is then the width of each input projection.
-    ffn_type: str = "relu2"
 
     n_heads: int = 8
     n_kv_heads: int = 2
@@ -68,6 +65,11 @@ class MiniPLEConfig:
 
     gradient_checkpointing: bool = False
 
+    # 0-based half-open middle-stack interval. Defaults preserve the reference.
+    loop_start: int = 6
+    loop_end: int = 12
+    loop_repeats: int = 1
+
     @classmethod
     def from_checkpoint(cls, config: dict) -> "MiniPLEConfig":
         if config.get("architecture_version") != 2:
@@ -87,8 +89,6 @@ class MiniPLEConfig:
                      "ple_dim", "ce_chunk_size"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
-        if self.ffn_type not in {"relu2", "swiglu"}:
-            raise ValueError("ffn_type must be one of: relu2, swiglu")
         if self.n_heads * self.head_dim > self.d_model:
             raise ValueError("attention inner width must not exceed d_model in this repo")
         if self.n_heads % self.n_kv_heads != 0:
@@ -97,6 +97,11 @@ class MiniPLEConfig:
             raise ValueError("head_dim must be even for RoPE")
         if len(self.attention_pattern) != self.n_layers or set(self.attention_pattern) - {"L", "G"}:
             raise ValueError("attention_pattern must contain one L or G per layer")
+        if self.loop_repeats < 1:
+            raise ValueError("loop_repeats must be >= 1")
+        # The interval matters only when looping is enabled.
+        if self.loop_repeats > 1 and not (0 <= self.loop_start < self.loop_end <= self.n_layers):
+            raise ValueError("Invalid loop interval: require 0 <= start < end <= n_layers")
         if not isinstance(self.global_nope, bool):
             raise ValueError("global_nope must be a boolean")
         if self.attn_backend not in {"auto", "flash", "sdpa"}:
@@ -241,25 +246,6 @@ class ReLU2MLP(nn.Module):
         return self.fc2(h)
 
 
-class SwiGLUMLP(nn.Module):
-    """Gated SiLU feed-forward block: (SiLU(x W_gate) * x W_up) W_down.
-
-    The gate and up projections stay separate so Muon orthogonalizes each
-    matrix independently instead of treating a fused projection as one update.
-    """
-
-    def __init__(self, cfg: MiniPLEConfig):
-        super().__init__()
-        self.norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
-        self.gate_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
-        self.up_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
-        self.down_proj = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.norm(x)
-        return self.down_proj(F.silu(self.gate_proj(h)) * self.up_proj(h))
-
-
 class PLEInjection(nn.Module):
     """Gemma-4-inspired gated injection of a layer-specific token embedding."""
 
@@ -281,7 +267,7 @@ class MiniPLEBlock(nn.Module):
     def __init__(self, cfg: MiniPLEConfig, is_local: bool):
         super().__init__()
         self.attn = GQAAttention(cfg, is_local=is_local)
-        self.mlp = SwiGLUMLP(cfg) if cfg.ffn_type == "swiglu" else ReLU2MLP(cfg)
+        self.mlp = ReLU2MLP(cfg)
         self.ple = PLEInjection(cfg)
 
     def forward(
@@ -306,8 +292,6 @@ class MiniPLE(nn.Module):
     Local layers use RoPE; global layers default to NoPE.
     Every attention head has a learned zero-value softmax sink.
     The output head is tied to the token embedding.
-    The feed-forward block defaults to ReLU2; cfg.ffn_type="swiglu" selects
-    the gated SiLU variant (use d_ff=2048 to keep the baseline parameter count).
     """
 
     def __init__(self, cfg: Optional[MiniPLEConfig] = None):
@@ -330,6 +314,17 @@ class MiniPLE(nn.Module):
                 MiniPLEBlock(cfg, is_local=(kind == "L"))
                 for kind in cfg.attention_pattern
             ]
+        )
+        # Each entry is an index into self.blocks, not a new block/parameter.
+        # For repeats=2, blocks 7-12 execute twice as a STACK (not layerwise).
+        self.execution_plan = (
+            tuple(range(cfg.n_layers))
+            if cfg.loop_repeats == 1
+            else (
+                tuple(range(cfg.loop_start))
+                + tuple(range(cfg.loop_start, cfg.loop_end)) * cfg.loop_repeats
+                + tuple(range(cfg.loop_end, cfg.n_layers))
+            )
         )
         self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
 
@@ -358,10 +353,7 @@ class MiniPLE(nn.Module):
         # Residual branches start as identity paths, as in the speedrun-inspired recipe.
         for block in self.blocks:
             nn.init.zeros_(block.attn.out_proj.weight)
-            if isinstance(block.mlp, SwiGLUMLP):
-                nn.init.zeros_(block.mlp.down_proj.weight)
-            else:
-                nn.init.zeros_(block.mlp.fc2.weight)
+            nn.init.zeros_(block.mlp.fc2.weight)
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
@@ -401,12 +393,21 @@ class MiniPLE(nn.Module):
         layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
         mask = self.local_mask[:t, :t]
 
-        for index, (block, layer_ple) in enumerate(zip(self.blocks, layer_ples)):
+        # For cached inference, repeated executions need DISTINCT KV caches
+        # even though they reuse the same learned block weights.
+        if kv_cache is not None and len(kv_cache) != len(self.execution_plan):
+            raise ValueError("KV cache count must match executed block count")
+
+        for execution_index, block_index in enumerate(self.execution_plan):
+            block = self.blocks[block_index]
+            # Reuse the same layer-specific PLE for both visits: no extra params.
+            layer_ple = layer_ples[block_index]
             if self.cfg.gradient_checkpointing and self.training:
                 x = checkpoint(block, x, layer_ple, mask, use_reentrant=False)
             else:
                 x = block(x, layer_ple, mask,
-                          kv_cache[index] if kv_cache is not None else None, cache_lengths)
+                          kv_cache[execution_index] if kv_cache is not None else None,
+                          cache_lengths)
 
         hidden = self.final_norm(x).to(x.dtype)
         if cache_lengths is not None:
