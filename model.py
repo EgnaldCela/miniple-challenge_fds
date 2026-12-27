@@ -69,6 +69,8 @@ class MiniPLEConfig:
     loop_start: int = 6
     loop_end: int = 12
     loop_repeats: int = 1
+    loop_lora_rank: int = 0  # 0 preserves the original looped model
+    loop_lora_alpha: float = 8.0
 
     @classmethod
     def from_checkpoint(cls, config: dict) -> "MiniPLEConfig":
@@ -97,6 +99,10 @@ class MiniPLEConfig:
             raise ValueError("head_dim must be even for RoPE")
         if len(self.attention_pattern) != self.n_layers or set(self.attention_pattern) - {"L", "G"}:
             raise ValueError("attention_pattern must contain one L or G per layer")
+        if self.loop_lora_rank < 0:
+            raise ValueError("loop_lora_rank must be nonnegative")
+        if self.loop_lora_rank > 0 and (self.loop_repeats <= 1 or self.loop_lora_alpha <= 0):
+            raise ValueError("LoRA needs loop_repeats > 1 and positive alpha")
         if self.loop_repeats < 1:
             raise ValueError("loop_repeats must be >= 1")
         # The interval matters only when looping is enabled.
@@ -179,12 +185,14 @@ class GQAAttention(nn.Module):
                 and x.dtype in {torch.float16, torch.bfloat16})
 
     def forward(self, x: torch.Tensor, local_mask: Optional[torch.Tensor],
-                kv_cache=None, cache_lengths=None) -> torch.Tensor:
+                kv_cache=None, cache_lengths=None, loop_lora=None) -> torch.Tensor:
         b, t, _ = x.shape
         h = self.norm(x)
 
         # FlashAttention native layout: [B, T, H, D].
         qkv = self.qkv_proj(h)
+        if loop_lora is not None:
+            qkv = qkv + loop_lora.qkv(h)
         q, k, v = qkv.split(
             (self.q_width, self.kv_width, self.kv_width), dim=-1
         )
@@ -202,7 +210,9 @@ class GQAAttention(nn.Module):
                 rotary_cos=self.rope.cos if self.rope is not None else None,
                 rotary_sin=self.rope.sin if self.rope is not None else None,
             )
-            return self.out_proj(out.reshape(b, t, self.q_width))
+            out = out.reshape(b, t, self.q_width)
+            projected = self.out_proj(out)
+            return projected if loop_lora is None else projected + loop_lora.out(out)
 
         if self.rope is not None:
             q = self.rope(q)
@@ -230,7 +240,8 @@ class GQAAttention(nn.Module):
             )
             out = out.transpose(1, 2).contiguous().view(b, t, self.q_width)
 
-        return self.out_proj(out)
+        projected = self.out_proj(out)
+        return projected if loop_lora is None else projected + loop_lora.out(out)
 
 
 class ReLU2MLP(nn.Module):
@@ -240,10 +251,14 @@ class ReLU2MLP(nn.Module):
         self.fc1 = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
         self.fc2 = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.fc1(self.norm(x))
+    def forward(self, x: torch.Tensor, loop_lora=None) -> torch.Tensor:
+        normed = self.norm(x)
+        h = self.fc1(normed)
+        if loop_lora is not None:
+            h = h + loop_lora.fc1(normed)
         h = F.relu(h).square()
-        return self.fc2(h)
+        out = self.fc2(h)
+        return out if loop_lora is None else out + loop_lora.fc2(h)
 
 
 class PLEInjection(nn.Module):
@@ -263,6 +278,31 @@ class PLEInjection(nn.Module):
         return self.out_norm(update)
 
 
+class LowRankDelta(nn.Module):
+    """One trainable low-rank correction; initial effective delta is zero."""
+
+    def __init__(self, d_in: int, d_out: int, rank: int, alpha: float):
+        super().__init__()
+        self.a = nn.Linear(d_in, rank, bias=False)
+        self.b = nn.Linear(rank, d_out, bias=False)
+        self.scale = alpha / rank
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.b(self.a(x)) * self.scale
+
+
+class LoopBlockAdapters(nn.Module):
+    """Four projection adapters for one visit to a repeated block."""
+
+    def __init__(self, cfg: MiniPLEConfig):
+        super().__init__()
+        r, alpha = cfg.loop_lora_rank, cfg.loop_lora_alpha
+        self.qkv = LowRankDelta(cfg.d_model, (cfg.n_heads + 2 * cfg.n_kv_heads) * cfg.head_dim, r, alpha)
+        self.out = LowRankDelta(cfg.n_heads * cfg.head_dim, cfg.d_model, r, alpha)
+        self.fc1 = LowRankDelta(cfg.d_model, cfg.d_ff, r, alpha)
+        self.fc2 = LowRankDelta(cfg.d_ff, cfg.d_model, r, alpha)
+
+
 class MiniPLEBlock(nn.Module):
     def __init__(self, cfg: MiniPLEConfig, is_local: bool):
         super().__init__()
@@ -277,9 +317,10 @@ class MiniPLEBlock(nn.Module):
         local_mask: Optional[torch.Tensor],
         kv_cache=None,
         cache_lengths=None,
+        loop_lora=None,
     ) -> torch.Tensor:
-        x = x + self.attn(x, local_mask, kv_cache, cache_lengths).to(x.dtype)
-        x = x + self.mlp(x).to(x.dtype)
+        x = x + self.attn(x, local_mask, kv_cache, cache_lengths, loop_lora).to(x.dtype)
+        x = x + self.mlp(x, loop_lora).to(x.dtype)
         x = x + self.ple(x, ple).to(x.dtype)
         return x
 
@@ -315,6 +356,16 @@ class MiniPLE(nn.Module):
                 for kind in cfg.attention_pattern
             ]
         )
+        # Each repetition gets independent low-rank corrections, not duplicate blocks.
+        # Do not shift the seeded initialization of existing shared weights.
+        with torch.random.fork_rng(devices=[]):
+            self.loop_adapters = nn.ModuleList([
+                nn.ModuleList([
+                    LoopBlockAdapters(cfg)
+                    for _ in range(cfg.loop_end - cfg.loop_start)
+                ])
+                for _ in range(cfg.loop_repeats)
+            ]) if cfg.loop_lora_rank > 0 else nn.ModuleList()
         # Each entry is an index into self.blocks, not a new block/parameter.
         # For repeats=2, blocks 7-12 execute twice as a STACK (not layerwise).
         self.execution_plan = (
@@ -341,6 +392,10 @@ class MiniPLE(nn.Module):
 
         self.apply(self._init_weights)
         self._zero_init_residual_projections()
+        # self.apply() reinitializes all Linear weights; zero LoRA B *afterwards*.
+        for module in self.loop_adapters.modules():
+            if isinstance(module, LowRankDelta):
+                nn.init.zeros_(module.b.weight)
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
@@ -402,12 +457,20 @@ class MiniPLE(nn.Module):
             block = self.blocks[block_index]
             # Reuse the same layer-specific PLE for both visits: no extra params.
             layer_ple = layer_ples[block_index]
+            loop_lora = None
+            if self.cfg.loop_lora_rank > 0:
+                loop_size = self.cfg.loop_end - self.cfg.loop_start
+                loop_offset = execution_index - self.cfg.loop_start
+                if 0 <= loop_offset < loop_size * self.cfg.loop_repeats:
+                    repetition, local_index = divmod(loop_offset, loop_size)
+                    loop_lora = self.loop_adapters[repetition][local_index]
             if self.cfg.gradient_checkpointing and self.training:
-                x = checkpoint(block, x, layer_ple, mask, use_reentrant=False)
+                x = checkpoint(block, x, layer_ple, mask, use_reentrant=False,
+                               loop_lora=loop_lora)
             else:
                 x = block(x, layer_ple, mask,
                           kv_cache[execution_index] if kv_cache is not None else None,
-                          cache_lengths)
+                          cache_lengths, loop_lora)
 
         hidden = self.final_norm(x).to(x.dtype)
         if cache_lengths is not None:

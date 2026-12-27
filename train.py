@@ -182,6 +182,10 @@ def parse_args():
                    help="0-based exclusive end of the repeated stack")
     p.add_argument("--loop-repeats", type=int, default=1,
                    help="total traversals of the middle stack; 1 = no loop")
+    p.add_argument("--loop-lora-rank", type=int, default=0,
+                   help="rank of loop-specific QKV/attention/MLP adapters; 0 = disabled")
+    p.add_argument("--loop-lora-alpha", type=float, default=8.0,
+                   help="LoRA scaling numerator")
 
     p.add_argument("--eval-interval", type=int, default=250)
     p.add_argument(
@@ -525,10 +529,15 @@ def main():
         if (cfg.loop_start, cfg.loop_end, cfg.loop_repeats) != (
                 args.loop_start, args.loop_end, args.loop_repeats):
             raise ValueError("Resume looping configuration mismatch")
+        if (cfg.loop_lora_rank, cfg.loop_lora_alpha) != (
+                args.loop_lora_rank, args.loop_lora_alpha):
+            raise ValueError("Resume LoRA configuration mismatch")
     else:
         cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len,
                             loop_start=args.loop_start, loop_end=args.loop_end,
-                            loop_repeats=args.loop_repeats)
+                            loop_repeats=args.loop_repeats,
+                            loop_lora_rank=args.loop_lora_rank,
+                            loop_lora_alpha=args.loop_lora_alpha)
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
