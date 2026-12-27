@@ -32,7 +32,7 @@ class MiniPLEConfig:
     vocab_size: int = 32_768
     max_seq_len: int = 2_048
 
-    n_layers: int = 18
+    n_layers: int = 26
     d_model: int = 640
     d_ff: int = 3_072
 
@@ -40,11 +40,11 @@ class MiniPLEConfig:
     n_kv_heads: int = 2
     head_dim: int = 64
     local_window: int = 256
-    attention_pattern: str = "GGLLLGLLLGLLLGLLLG"
+    attention_pattern: str = "GGLLLGLLLGLLLGLLLGLLLGLLLG"
     global_nope: bool = True  # Local layers keep RoPE; global layers omit it.
 
     # Gemma-4-inspired per-layer token memory.
-    ple_dim: int = 64
+    ple_dim: int = 0
 
     dropout: float = 0.0
     rope_base: float = 10_000.0
@@ -81,9 +81,11 @@ class MiniPLEConfig:
             raise ValueError("architecture_version must be 2")
         for name in ("vocab_size", "max_seq_len", "n_layers", "d_model", "d_ff",
                      "n_heads", "n_kv_heads", "head_dim", "local_window",
-                     "ple_dim", "ce_chunk_size"):
+                     "ce_chunk_size"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
+        if self.ple_dim < 0:
+            raise ValueError("ple_dim must be nonnegative")
         if self.n_heads * self.head_dim > self.d_model:
             raise ValueError("attention inner width must not exceed d_model in this repo")
         if self.n_heads % self.n_kv_heads != 0:
@@ -258,7 +260,7 @@ class MiniPLEBlock(nn.Module):
         super().__init__()
         self.attn = GQAAttention(cfg, is_local=is_local)
         self.mlp = ReLU2MLP(cfg)
-        self.ple = PLEInjection(cfg)
+        self.ple = PLEInjection(cfg) if cfg.ple_dim > 0 else None
 
     def forward(
         self,
@@ -270,7 +272,8 @@ class MiniPLEBlock(nn.Module):
     ) -> torch.Tensor:
         x = x + self.attn(x, local_mask, kv_cache, cache_lengths).to(x.dtype)
         x = x + self.mlp(x).to(x.dtype)
-        x = x + self.ple(x, ple).to(x.dtype)
+        if self.ple is not None:
+            x = x + self.ple(x, ple).to(x.dtype)
         return x
 
 
@@ -293,11 +296,12 @@ class MiniPLE(nn.Module):
         self.token_embedding = nn.Embedding(cfg.vocab_size, cfg.d_model)
 
         # One packed lookup gives every token a distinct PLE vector per layer.
-        self.ple_embedding = nn.Embedding(cfg.vocab_size, cfg.n_layers * cfg.ple_dim)
-        self.ple_context_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
-        self.ple_context_proj = nn.Linear(
-            cfg.d_model, cfg.n_layers * cfg.ple_dim, bias=False
-        )
+        if cfg.ple_dim > 0:
+            self.ple_embedding = nn.Embedding(cfg.vocab_size, cfg.n_layers * cfg.ple_dim)
+            self.ple_context_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
+            self.ple_context_proj = nn.Linear(
+                cfg.d_model, cfg.n_layers * cfg.ple_dim, bias=False
+            )
 
         self.blocks = nn.ModuleList(
             [
@@ -369,7 +373,11 @@ class MiniPLE(nn.Module):
         token_emb = self._cast_embedding_activation(self.token_embedding(input_ids))
         x = token_emb * math.sqrt(self.cfg.d_model)
         # Split once so backward assembles layer gradients together.
-        layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
+        layer_ples = (
+            self._build_ple(input_ids, token_emb).unbind(dim=2)
+            if self.cfg.ple_dim > 0
+            else (None,) * self.cfg.n_layers
+        )
         mask = self.local_mask[:t, :t]
 
         for index, (block, layer_ple) in enumerate(zip(self.blocks, layer_ples)):
