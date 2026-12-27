@@ -1,2 +1,0 @@
-Branch: origin/exp/mobilellm-deepthin
-Commit: dbb9a2fac28c603b140b5b90d5843242fe594a30

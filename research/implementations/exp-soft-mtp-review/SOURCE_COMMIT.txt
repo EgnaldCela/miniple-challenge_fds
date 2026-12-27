@@ -1,2 +1,0 @@
-Branch: origin/exp/soft-mtp-review
-Commit: 6140d5e2dabc21cfc14b1b6268bb50d09c3a74f6

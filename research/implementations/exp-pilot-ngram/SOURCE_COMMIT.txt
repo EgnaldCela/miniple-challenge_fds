@@ -1,2 +1,0 @@
-Branch: origin/exp/pilot-ngram
-Commit: 44c995c72cac77f60e98bbee49c7cd64a0098888

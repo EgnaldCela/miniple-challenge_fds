@@ -1,2 +1,0 @@
-Branch: origin/exp-entmax
-Commit: d5534e6fd9fd0177f9d6a4105d01b08da6960a32

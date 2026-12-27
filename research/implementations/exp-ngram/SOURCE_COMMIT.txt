@@ -1,2 +1,0 @@
-Branch: origin/exp-ngram
-Commit: 3d68765b80077459367e4178e8d6d1f5bd88d58d
