@@ -220,6 +220,10 @@ def parse_args():
     p.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
 
     p.add_argument("--seed", type=int, default=1337)
+    p.add_argument("--n-layers", type=int, default=None)
+    p.add_argument("--ple-dim", type=int, default=None)
+    p.add_argument("--d-ff", type=int, default=None)
+    p.add_argument("--attention-pattern", type=str, default=None)
     p.add_argument("--resume", type=Path, default=None)
     return p.parse_args()
 
@@ -510,10 +514,32 @@ def main():
         if ckpt.get("optimizer", {}).get("muon_version") != 1:
             raise ValueError("Resume requires a MuonAdamW v1 checkpoint")
         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
+        for flag, attr in (
+            ("n_layers", "n_layers"),
+            ("ple_dim", "ple_dim"),
+            ("d_ff", "d_ff"),
+            ("attention_pattern", "attention_pattern"),
+        ):
+            value = getattr(args, flag)
+            if value is not None and value != getattr(cfg, attr):
+                raise ValueError(
+                    f"Resume architecture mismatch for {flag}: "
+                    f"checkpoint={getattr(cfg, attr)}, CLI={value}"
+                )
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
     else:
         cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
+        for flag, attr in (
+            ("n_layers", "n_layers"),
+            ("ple_dim", "ple_dim"),
+            ("d_ff", "d_ff"),
+            ("attention_pattern", "attention_pattern"),
+        ):
+            value = getattr(args, flag)
+            if value is not None:
+                setattr(cfg, attr, value)
+        cfg.validate()
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
