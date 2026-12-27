@@ -66,7 +66,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 continue
             if p.dtype != torch.float32:
                 raise ValueError("MuonAdamW requires FP32 master parameters; use autocast")
-            if id(p) in excluded or p.ndim < 2:
+            if id(p) in excluded or p.ndim < 2 or name == "loop_mlp_scales":
                 auxiliary.append(p)
                 aux_names.append(name)
             else:

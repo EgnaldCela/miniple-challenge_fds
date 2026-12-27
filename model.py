@@ -69,6 +69,8 @@ class MiniPLEConfig:
     loop_start: int = 6
     loop_end: int = 12
     loop_repeats: int = 1
+    # Enable learned per-pass scaling of the MLP residual in the repeated stack.
+    loop_timestep_scaling: bool = False
 
     @classmethod
     def from_checkpoint(cls, config: dict) -> "MiniPLEConfig":
@@ -99,6 +101,8 @@ class MiniPLEConfig:
             raise ValueError("attention_pattern must contain one L or G per layer")
         if self.loop_repeats < 1:
             raise ValueError("loop_repeats must be >= 1")
+        if self.loop_timestep_scaling and self.loop_repeats < 2:
+            raise ValueError("timestep scaling requires loop_repeats >= 2")
         # The interval matters only when looping is enabled.
         if self.loop_repeats > 1 and not (0 <= self.loop_start < self.loop_end <= self.n_layers):
             raise ValueError("Invalid loop interval: require 0 <= start < end <= n_layers")
@@ -277,9 +281,13 @@ class MiniPLEBlock(nn.Module):
         local_mask: Optional[torch.Tensor],
         kv_cache=None,
         cache_lengths=None,
+        mlp_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         x = x + self.attn(x, local_mask, kv_cache, cache_lengths).to(x.dtype)
-        x = x + self.mlp(x).to(x.dtype)
+        mlp_update = self.mlp(x)
+        if mlp_scale is not None:
+            mlp_update = mlp_update * mlp_scale.to(dtype=mlp_update.dtype)
+        x = x + mlp_update.to(x.dtype)
         x = x + self.ple(x, ple).to(x.dtype)
         return x
 
@@ -325,6 +333,12 @@ class MiniPLE(nn.Module):
                 + tuple(range(cfg.loop_start, cfg.loop_end)) * cfg.loop_repeats
                 + tuple(range(cfg.loop_end, cfg.n_layers))
             )
+        )
+        # New parameters are allocated ONLY when enabled, and torch.ones
+        # consumes no random numbers. Shape: [pass, block-in-loop, width].
+        self.loop_mlp_scales = (
+            nn.Parameter(torch.ones(cfg.loop_repeats, cfg.loop_end - cfg.loop_start, cfg.d_model))
+            if cfg.loop_timestep_scaling else None
         )
         self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
 
@@ -402,12 +416,22 @@ class MiniPLE(nn.Module):
             block = self.blocks[block_index]
             # Reuse the same layer-specific PLE for both visits: no extra params.
             layer_ple = layer_ples[block_index]
+            mlp_scale = None
+            if self.loop_mlp_scales is not None:
+                span = self.cfg.loop_end - self.cfg.loop_start
+                offset = execution_index - self.cfg.loop_start
+                if 0 <= offset < span * self.cfg.loop_repeats:
+                    pass_idx, layer_idx = divmod(offset, span)
+                    mlp_scale = self.loop_mlp_scales[pass_idx, layer_idx]
             if self.cfg.gradient_checkpointing and self.training:
-                x = checkpoint(block, x, layer_ple, mask, use_reentrant=False)
+                # Pass scale as an explicit tensor argument to checkpoint.
+                # Avoid closures that capture a changing `block` variable.
+                x = checkpoint(block, x, layer_ple, mask, None, None, mlp_scale,
+                               use_reentrant=False)
             else:
                 x = block(x, layer_ple, mask,
                           kv_cache[execution_index] if kv_cache is not None else None,
-                          cache_lengths)
+                          cache_lengths, mlp_scale=mlp_scale)
 
         hidden = self.final_norm(x).to(x.dtype)
         if cache_lengths is not None:

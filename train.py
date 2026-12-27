@@ -183,6 +183,8 @@ def parse_args():
     p.add_argument("--loop-repeats", type=int, default=1,
                    help="total traversals of the middle stack; 1 = no loop")
 
+    p.add_argument("--loop-timestep-scaling", action="store_true",
+                   help="learn per-iteration MLP residual scales in repeated blocks")
     p.add_argument("--eval-interval", type=int, default=250)
     p.add_argument(
         "--eval-sequences",
@@ -525,10 +527,13 @@ def main():
         if (cfg.loop_start, cfg.loop_end, cfg.loop_repeats) != (
                 args.loop_start, args.loop_end, args.loop_repeats):
             raise ValueError("Resume looping configuration mismatch")
+        if cfg.loop_timestep_scaling != args.loop_timestep_scaling:
+            raise ValueError("Resume timestep-scaling configuration mismatch")
     else:
         cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len,
                             loop_start=args.loop_start, loop_end=args.loop_end,
-                            loop_repeats=args.loop_repeats)
+                            loop_repeats=args.loop_repeats,
+                            loop_timestep_scaling=args.loop_timestep_scaling)
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
