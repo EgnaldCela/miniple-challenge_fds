@@ -1,0 +1,647 @@
+diff --git a/experiments/exp-ngram-bigram/pilot_500steps/metrics.jsonl b/experiments/exp-ngram-bigram/pilot_500steps/metrics.jsonl
+new file mode 100644
+index 0000000..27b5bd5
+--- /dev/null
++++ b/experiments/exp-ngram-bigram/pilot_500steps/metrics.jsonl
+@@ -0,0 +1,55 @@
++{"time_unix": 1797419319.8836884, "event": "start", "step": 0, "total_steps": 18310, "resume": null, "args": {"data_dir": "/leonardo_work/IscrC_TBSP/egnald/miniple-looped-review/data/ultrafineweb_3b", "out_dir": "experiments/exp-ngram-bigram/pilot_500steps", "validate_data_only": false, "stage1_tokens": 2100000000, "decay_tokens": 900000000, "mix_start_tokens": 1500000000, "micro_batch": 20, "grad_accum": 4, "seq_len": 2048, "lr": 0.00075, "muon_lr": 0.001, "muon_momentum": 0.95, "muon_ns_steps": 5, "warmup_tokens": 10000000, "weight_decay": 0.2, "beta1": 0.9, "beta2": 0.95, "grad_clip": 0.2, "eval_interval": 250, "eval_sequences": 128, "save_interval": 0, "log_interval": 10, "attn": "flash", "loss_backend": "liger", "sampled_softmax": "pr360", "full_softmax_at_decay": true, "compile": true, "compile_mode": "max-autotune-no-cudagraphs", "grad_checkpointing": true, "ce_chunk_size": 2048, "device": "cuda", "dtype": "bf16", "seed": 1337, "resume": null, "pilot_steps": 500, "ple_dim": 64, "ngram_order": 2, "ngram_vocab_size": 131071, "ngram_dim": 64, "ngram_hashes": 2, "ngram_inject": "ple"}, "model_config": {"architecture_version": 2, "vocab_size": 32768, "max_seq_len": 2048, "n_layers": 18, "d_model": 640, "d_ff": 3072, "n_heads": 8, "n_kv_heads": 2, "head_dim": 64, "local_window": 256, "attention_pattern": "GGLLLGLLLGLLLGLLLG", "global_nope": true, "ple_dim": 64, "dropout": 0.0, "rope_base": 10000.0, "rms_eps": 1e-06, "ngram_order": 2, "ngram_vocab_size": 131071, "ngram_dim": 64, "ngram_num_hashes": 2, "ngram_inject": "ple", "ngram_max_infer_batch": 128, "attn_backend": "flash", "loss_backend": "liger", "ce_chunk_size": 2048, "gradient_checkpointing": true}, "schedule": {"data_fingerprint": "fa8e5650b88e23082ed2a4e43d74e29b6fb923cbce3fc48f92b428721f5e7680", "micro_batch": 20, "grad_accum": 4, "seq_len": 2048, "tokens_per_step": 163840, "stage1_steps": 12817, "decay_steps": 5493, "mix_start_steps": 9155, "mix_start_scheduled_tokens": 1499955200, "total_steps": 18310, "stage1_scheduled_tokens": 2099937280, "decay_scheduled_tokens": 899973120, "total_scheduled_tokens": 2999910400, "warmup_tokens_requested": 10000000, "warmup_steps": 62, "warmup_scheduled_tokens": 10158080, "lr": 0.00075, "sampled_softmax": "pr360", "full_softmax_at_decay": true, "data_mix_patterns": {"stable": ["l2", "l2", "l2", "qa", "l2", "l2", "l2", "style"], "cooldown": ["l2", "l2", "qa", "style"]}, "decay_data": "l3_mix", "decay_required_tokens": {"stage1_l2.bin": 1499955200, "decay_l2.bin": 899973120, "decay_l3_qa.bin": 299991040, "decay_l3_style.bin": 299991040}, "dtype": "torch.bfloat16"}, "parameter_inventory": {"total_parameters": 154958352, "trainable_parameters": 154958352, "deployed_parameters": 154958352, "ngram_parameters": 8462336, "active_parameters_per_token": 108822352, "parameter_free_buffer_bytes": 10486832}}
++{"time_unix": 1797419592.2924058, "event": "train", "step": 1, "tokens": 163840, "stage": "stable-L2", "loss": 9.368878364562988, "averaged_steps": 1, "lr": 1.2096774193548387e-05, "grad_norm": 1.3170580863952637, "tokens_per_second": 601.4987290124207, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 1.6129032258064517e-05, "muon_update_rms": 0.12416688352823257, "muon_weight_rms": 0.014542585238814354}
++{"time_unix": 1797419600.8162622, "event": "train", "step": 10, "tokens": 1638400, "stage": "stable-L2", "loss": 9.287713050842285, "averaged_steps": 9, "lr": 0.00012096774193548387, "grad_norm": 1.0244306325912476, "tokens_per_second": 173013.4892386264, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.00016129032258064516, "muon_update_rms": 0.15985555946826935, "muon_weight_rms": 0.014574755914509296}
++{"time_unix": 1797419610.2236943, "event": "train", "step": 20, "tokens": 3276800, "stage": "stable-L2", "loss": 8.938408851623535, "averaged_steps": 10, "lr": 0.00024193548387096774, "grad_norm": 0.9017969369888306, "tokens_per_second": 174180.147222484, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.0003225806451612903, "muon_update_rms": 0.16116571426391602, "muon_weight_rms": 0.014680922031402588}
++{"time_unix": 1797419619.6344888, "event": "train", "step": 30, "tokens": 4915200, "stage": "stable-L2", "loss": 8.402937889099121, "averaged_steps": 10, "lr": 0.00036290322580645164, "grad_norm": 0.873114287853241, "tokens_per_second": 174119.96260136008, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.0004838709677419355, "muon_update_rms": 0.16373157501220703, "muon_weight_rms": 0.014878790825605392}
++{"time_unix": 1797419629.0527747, "event": "train", "step": 40, "tokens": 6553600, "stage": "stable-L2", "loss": 7.641716957092285, "averaged_steps": 10, "lr": 0.0004838709677419355, "grad_norm": 0.9112287163734436, "tokens_per_second": 173979.30054554454, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.0006451612903225806, "muon_update_rms": 0.16359329223632812, "muon_weight_rms": 0.015191980637609959}
++{"time_unix": 1797419638.4656787, "event": "train", "step": 50, "tokens": 8192000, "stage": "stable-L2", "loss": 6.8255934715271, "averaged_steps": 10, "lr": 0.0006048387096774194, "grad_norm": 0.49809855222702026, "tokens_per_second": 174077.85852059984, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.0008064516129032258, "muon_update_rms": 0.17542771995067596, "muon_weight_rms": 0.015576878562569618}
++{"time_unix": 1797419647.8870656, "event": "train", "step": 60, "tokens": 9830400, "stage": "stable-L2", "loss": 6.446234226226807, "averaged_steps": 10, "lr": 0.0007258064516129033, "grad_norm": 0.45896080136299133, "tokens_per_second": 173920.743635952, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.000967741935483871, "muon_update_rms": 0.184618279337883, "muon_weight_rms": 0.015885289758443832}
++{"time_unix": 1797419657.3055027, "event": "train", "step": 70, "tokens": 11468800, "stage": "stable-L2", "loss": 6.2423624992370605, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3621898591518402, "tokens_per_second": 173978.7815593691, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18065084517002106, "muon_weight_rms": 0.01612231507897377}
++{"time_unix": 1797419666.727227, "event": "train", "step": 80, "tokens": 13107200, "stage": "stable-L2", "loss": 6.107890605926514, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3877616226673126, "tokens_per_second": 173922.0753410308, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17915457487106323, "muon_weight_rms": 0.016355406492948532}
++{"time_unix": 1797419676.1469653, "event": "train", "step": 90, "tokens": 14745600, "stage": "stable-L2", "loss": 5.986942291259766, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.31343093514442444, "tokens_per_second": 173954.41060847347, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1787385791540146, "muon_weight_rms": 0.016591254621744156}
++{"time_unix": 1797419685.5509446, "event": "train", "step": 100, "tokens": 16384000, "stage": "stable-L2", "loss": 5.904332160949707, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.35627952218055725, "tokens_per_second": 174249.2795179975, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17875686287879944, "muon_weight_rms": 0.01682274602353573}
++{"time_unix": 1797419694.9535098, "event": "train", "step": 110, "tokens": 18022400, "stage": "stable-L2", "loss": 5.80096435546875, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.312646746635437, "tokens_per_second": 174270.65582541702, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17871056497097015, "muon_weight_rms": 0.0170640517026186}
++{"time_unix": 1797419704.354775, "event": "train", "step": 120, "tokens": 19660800, "stage": "stable-L2", "loss": 5.691466808319092, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.30740246176719666, "tokens_per_second": 174294.29407869207, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1788301169872284, "muon_weight_rms": 0.017304783686995506}
++{"time_unix": 1797419713.7545407, "event": "train", "step": 130, "tokens": 21299200, "stage": "stable-L2", "loss": 5.6369853019714355, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3609909415245056, "tokens_per_second": 174323.71147166018, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17990583181381226, "muon_weight_rms": 0.01754925213754177}
++{"time_unix": 1797419723.1538124, "event": "train", "step": 140, "tokens": 22937600, "stage": "stable-L2", "loss": 5.554853439331055, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.387880802154541, "tokens_per_second": 174332.87341119754, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1807398945093155, "muon_weight_rms": 0.01779158040881157}
++{"time_unix": 1797419732.551944, "event": "train", "step": 150, "tokens": 24576000, "stage": "stable-L2", "loss": 5.486776351928711, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.384033739566803, "tokens_per_second": 174352.70027406944, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18110068142414093, "muon_weight_rms": 0.018039779737591743}
++{"time_unix": 1797419741.9496706, "event": "train", "step": 160, "tokens": 26214400, "stage": "stable-L2", "loss": 5.425739288330078, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3615088164806366, "tokens_per_second": 174358.8774140881, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18211738765239716, "muon_weight_rms": 0.018281955271959305}
++{"time_unix": 1797419751.3457785, "event": "train", "step": 170, "tokens": 27852800, "stage": "stable-L2", "loss": 5.307612895965576, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.38809704780578613, "tokens_per_second": 174390.38840786976, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18191611766815186, "muon_weight_rms": 0.018520412966609}
++{"time_unix": 1797419760.7410843, "event": "train", "step": 180, "tokens": 29491200, "stage": "stable-L2", "loss": 5.251256465911865, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3424208164215088, "tokens_per_second": 174405.40043182872, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18181316554546356, "muon_weight_rms": 0.01875174045562744}
++{"time_unix": 1797419770.136284, "event": "train", "step": 190, "tokens": 31129600, "stage": "stable-L2", "loss": 5.194471836090088, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3652766942977905, "tokens_per_second": 174412.89595677433, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18267212808132172, "muon_weight_rms": 0.018981192260980606}
++{"time_unix": 1797419779.5413437, "event": "train", "step": 200, "tokens": 32768000, "stage": "stable-L2", "loss": 5.226439952850342, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3224192261695862, "tokens_per_second": 174221.9555125236, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1822212040424347, "muon_weight_rms": 0.019216148182749748}
++{"time_unix": 1797419788.9380999, "event": "train", "step": 210, "tokens": 34406400, "stage": "stable-L2", "loss": 5.056843280792236, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.35750219225883484, "tokens_per_second": 174377.71236316793, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18235191702842712, "muon_weight_rms": 0.019430018961429596}
++{"time_unix": 1797419798.3284936, "event": "train", "step": 220, "tokens": 36044800, "stage": "stable-L2", "loss": 5.041850566864014, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.33671608567237854, "tokens_per_second": 174496.46582150698, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18185964226722717, "muon_weight_rms": 0.019648363813757896}
++{"time_unix": 1797419807.7169137, "event": "train", "step": 230, "tokens": 37683200, "stage": "stable-L2", "loss": 4.943294048309326, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3586009442806244, "tokens_per_second": 174535.06809693098, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18166601657867432, "muon_weight_rms": 0.019862022250890732}
++{"time_unix": 1797419817.1035142, "event": "train", "step": 240, "tokens": 39321600, "stage": "stable-L2", "loss": 4.9079132080078125, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.43419066071510315, "tokens_per_second": 174570.0447940815, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1813284307718277, "muon_weight_rms": 0.02007531002163887}
++{"time_unix": 1797419826.4903862, "event": "train", "step": 250, "tokens": 40960000, "stage": "stable-L2", "loss": 4.845795631408691, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.33243662118911743, "tokens_per_second": 174564.24941848335, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18152719736099243, "muon_weight_rms": 0.020285625010728836}
++{"time_unix": 1797419829.2011018, "event": "validation", "step": 250, "tokens": 40960000, "loss": 5.151948735117912, "perplexity": 172.76784124045412, "sequences": 128, "full_vocabulary": true}
++{"time_unix": 1797419838.582541, "event": "train", "step": 260, "tokens": 42598400, "stage": "stable-L2", "loss": 4.8068461418151855, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.30672410130500793, "tokens_per_second": 135504.52277554653, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1808893233537674, "muon_weight_rms": 0.020490333437919617}
++{"time_unix": 1797419847.9658036, "event": "train", "step": 270, "tokens": 44236800, "stage": "stable-L2", "loss": 4.758553981781006, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.32237350940704346, "tokens_per_second": 174628.39944441812, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18085768818855286, "muon_weight_rms": 0.020691370591521263}
++{"time_unix": 1797419857.347685, "event": "train", "step": 280, "tokens": 45875200, "stage": "stable-L2", "loss": 4.728251934051514, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.35485267639160156, "tokens_per_second": 174654.67839630824, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18055377900600433, "muon_weight_rms": 0.020896146073937416}
++{"time_unix": 1797419866.7292726, "event": "train", "step": 290, "tokens": 47513600, "stage": "stable-L2", "loss": 4.708144664764404, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.37537845969200134, "tokens_per_second": 174661.47064196994, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18033374845981598, "muon_weight_rms": 0.021098317578434944}
++{"time_unix": 1797419876.1091423, "event": "train", "step": 300, "tokens": 49152000, "stage": "stable-L2", "loss": 4.643531799316406, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.34297671914100647, "tokens_per_second": 174696.16668437907, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.18015499413013458, "muon_weight_rms": 0.021294929087162018}
++{"time_unix": 1797419885.4883153, "event": "train", "step": 310, "tokens": 50790400, "stage": "stable-L2", "loss": 4.597213268280029, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.32992884516716003, "tokens_per_second": 174708.41579901485, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17979300022125244, "muon_weight_rms": 0.02148735150694847}
++{"time_unix": 1797419894.8661277, "event": "train", "step": 320, "tokens": 52428800, "stage": "stable-L2", "loss": 4.5604634284973145, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3307655453681946, "tokens_per_second": 174728.50322704692, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17954660952091217, "muon_weight_rms": 0.02167833037674427}
++{"time_unix": 1797419904.2425838, "event": "train", "step": 330, "tokens": 54067200, "stage": "stable-L2", "loss": 4.5149736404418945, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3279362916946411, "tokens_per_second": 174755.52413415743, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1793621927499771, "muon_weight_rms": 0.021865827962756157}
++{"time_unix": 1797419913.6191816, "event": "train", "step": 340, "tokens": 55705600, "stage": "stable-L2", "loss": 4.506307601928711, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.2698425352573395, "tokens_per_second": 174756.93068740176, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17844852805137634, "muon_weight_rms": 0.022044716402888298}
++{"time_unix": 1797419922.9944873, "event": "train", "step": 350, "tokens": 57344000, "stage": "stable-L2", "loss": 4.43733024597168, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.35338911414146423, "tokens_per_second": 174776.94278285405, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17913347482681274, "muon_weight_rms": 0.022228727117180824}
++{"time_unix": 1797419932.369762, "event": "train", "step": 360, "tokens": 58982400, "stage": "stable-L2", "loss": 4.431239604949951, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.2977016866207123, "tokens_per_second": 174779.2414622414, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1785585731267929, "muon_weight_rms": 0.02241344377398491}
++{"time_unix": 1797419941.7440639, "event": "train", "step": 370, "tokens": 60620800, "stage": "stable-L2", "loss": 4.3875627517700195, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3231630027294159, "tokens_per_second": 174800.69158764783, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17839151620864868, "muon_weight_rms": 0.022588200867176056}
++{"time_unix": 1797419951.1163664, "event": "train", "step": 380, "tokens": 62259200, "stage": "stable-L2", "loss": 4.354198455810547, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3198109567165375, "tokens_per_second": 174832.56315883502, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17842161655426025, "muon_weight_rms": 0.022764746099710464}
++{"time_unix": 1797419960.4898689, "event": "train", "step": 390, "tokens": 63897600, "stage": "stable-L2", "loss": 4.331363677978516, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3490621745586395, "tokens_per_second": 174811.2980515096, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.178505539894104, "muon_weight_rms": 0.02294275350868702}
++{"time_unix": 1797419969.8635788, "event": "train", "step": 400, "tokens": 65536000, "stage": "stable-L2", "loss": 4.265133380889893, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.34001561999320984, "tokens_per_second": 174811.37174379508, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17825333774089813, "muon_weight_rms": 0.02311631850898266}
++{"time_unix": 1797419979.2356162, "event": "train", "step": 410, "tokens": 67174400, "stage": "stable-L2", "loss": 4.237532615661621, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.291606605052948, "tokens_per_second": 174840.59066496266, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1779516339302063, "muon_weight_rms": 0.023292366415262222}
++{"time_unix": 1797419988.6072743, "event": "train", "step": 420, "tokens": 68812800, "stage": "stable-L2", "loss": 4.183947563171387, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.38644689321517944, "tokens_per_second": 174845.56211269824, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17819252610206604, "muon_weight_rms": 0.02346486784517765}
++{"time_unix": 1797419997.9776192, "event": "train", "step": 430, "tokens": 70451200, "stage": "stable-L2", "loss": 4.200438976287842, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.29367268085479736, "tokens_per_second": 174871.09510190488, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17774558067321777, "muon_weight_rms": 0.023632753640413284}
++{"time_unix": 1797420007.34824, "event": "train", "step": 440, "tokens": 72089600, "stage": "stable-L2", "loss": 4.108602046966553, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.2839111387729645, "tokens_per_second": 174866.44959737425, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17805692553520203, "muon_weight_rms": 0.023796934634447098}
++{"time_unix": 1797420016.7175326, "event": "train", "step": 450, "tokens": 73728000, "stage": "stable-L2", "loss": 4.092165470123291, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.29330044984817505, "tokens_per_second": 174889.18069827295, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1779295951128006, "muon_weight_rms": 0.02396433986723423}
++{"time_unix": 1797420026.0851667, "event": "train", "step": 460, "tokens": 75366400, "stage": "stable-L2", "loss": 4.041856288909912, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.2781570553779602, "tokens_per_second": 174921.07315702233, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17759977281093597, "muon_weight_rms": 0.024127541109919548}
++{"time_unix": 1797420035.4535286, "event": "train", "step": 470, "tokens": 77004800, "stage": "stable-L2", "loss": 4.01801061630249, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.3190166652202606, "tokens_per_second": 174911.62054522434, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.1778821051120758, "muon_weight_rms": 0.024293377995491028}
++{"time_unix": 1797420044.8247886, "event": "train", "step": 480, "tokens": 78643200, "stage": "stable-L2", "loss": 4.068850994110107, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.2673306167125702, "tokens_per_second": 174854.04882473277, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17766225337982178, "muon_weight_rms": 0.024460099637508392}
++{"time_unix": 1797420054.192279, "event": "train", "step": 490, "tokens": 80281600, "stage": "stable-L2", "loss": 4.043721675872803, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.2692149579524994, "tokens_per_second": 174925.21460221495, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17757833003997803, "muon_weight_rms": 0.024617323651909828}
++{"time_unix": 1797420063.5584104, "event": "train", "step": 500, "tokens": 81920000, "stage": "stable-L2", "loss": 3.984015703201294, "averaged_steps": 10, "lr": 0.00075, "grad_norm": 0.44645726680755615, "tokens_per_second": 174951.5377218238, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.001, "muon_update_rms": 0.17775684595108032, "muon_weight_rms": 0.02477574720978737}
++{"time_unix": 1797420064.697959, "event": "validation", "step": 500, "tokens": 81920000, "loss": 4.259987443685532, "perplexity": 70.80909434743879, "sequences": 128, "full_vocabulary": true}
++{"time_unix": 1797420066.6491592, "event": "pilot_complete", "step": 500, "tokens": 81920000, "checkpoint": "experiments/exp-ngram-bigram/pilot_500steps/pilot_last.pt"}
+diff --git a/experiments/exp_regularization/metrics.jsonl b/experiments/exp_regularization/metrics.jsonl
+new file mode 100644
+index 0000000..db906d9
+--- /dev/null
++++ b/experiments/exp_regularization/metrics.jsonl
+@@ -0,0 +1,3 @@
++{"time_unix": 1796300404.9401333, "event": "start", "step": 0, "total_steps": 18310, "resume": null, "args": {"data_dir": "data/ultrafineweb_3b", "out_dir": "experiments/exp_regularization", "validate_data_only": false, "stage1_tokens": 2100000000, "decay_tokens": 900000000, "mix_start_tokens": 1500000000, "micro_batch": 10, "grad_accum": 8, "seq_len": 2048, "lr": 0.0006, "muon_lr": 0.0008, "muon_momentum": 0.95, "muon_ns_steps": 5, "warmup_tokens": 10000000, "weight_decay": 0.1, "beta1": 0.9, "beta2": 0.95, "grad_clip": 1.0, "eval_interval": 250, "eval_sequences": 128, "save_interval": 1000, "log_interval": 10, "attn": "sdpa", "loss_backend": "chunked", "sampled_softmax": "pr360", "full_softmax_at_decay": true, "compile": false, "compile_mode": "max-autotune-no-cudagraphs", "grad_checkpointing": true, "ce_chunk_size": 2048, "device": "auto", "dtype": "bf16", "seed": 1337, "resume": null, "ple_dim": 64, "ngram_order": 1, "ngram_vocab_size": 0, "ngram_dim": 64, "ngram_hashes": 2, "ngram_inject": "ple"}, "model_config": {"architecture_version": 2, "vocab_size": 32768, "max_seq_len": 2048, "n_layers": 18, "d_model": 640, "d_ff": 3072, "n_heads": 8, "n_kv_heads": 2, "head_dim": 64, "local_window": 256, "attention_pattern": "GGLLLGLLLGLLLGLLLG", "global_nope": true, "ple_dim": 64, "dropout": 0.0, "rope_base": 10000.0, "rms_eps": 1e-06, "ngram_order": 1, "ngram_vocab_size": 0, "ngram_dim": 64, "ngram_num_hashes": 2, "ngram_inject": "ple", "ngram_max_infer_batch": 128, "attn_backend": "sdpa", "loss_backend": "chunked", "ce_chunk_size": 2048, "gradient_checkpointing": true}, "schedule": {"data_fingerprint": "fa8e5650b88e23082ed2a4e43d74e29b6fb923cbce3fc48f92b428721f5e7680", "micro_batch": 10, "grad_accum": 8, "seq_len": 2048, "tokens_per_step": 163840, "stage1_steps": 12817, "decay_steps": 5493, "mix_start_steps": 9155, "mix_start_scheduled_tokens": 1499955200, "total_steps": 18310, "stage1_scheduled_tokens": 2099937280, "decay_scheduled_tokens": 899973120, "total_scheduled_tokens": 2999910400, "warmup_tokens_requested": 10000000, "warmup_steps": 62, "warmup_scheduled_tokens": 10158080, "lr": 0.0006, "sampled_softmax": "pr360", "full_softmax_at_decay": true, "data_mix_patterns": {"stable": ["l2", "l2", "l2", "qa", "l2", "l2", "l2", "style"], "cooldown": ["l2", "l2", "qa", "style"]}, "decay_data": "l3_mix", "decay_required_tokens": {"stage1_l2.bin": 1499955200, "decay_l2.bin": 899973120, "decay_l3_qa.bin": 299991040, "decay_l3_style.bin": 299991040}, "dtype": "torch.bfloat16"}, "parameter_inventory": {"total_parameters": 146496016, "trainable_parameters": 146496016, "deployed_parameters": 146496016, "ngram_parameters": 0, "active_parameters_per_token": 108748432, "parameter_free_buffer_bytes": 10485760}}
++{"time_unix": 1796300490.3061593, "event": "train", "step": 1, "tokens": 163840, "stage": "stable-L2", "loss": 9.365596771240234, "averaged_steps": 1, "lr": 9.677419354838709e-06, "grad_norm": 1.2881877422332764, "tokens_per_second": 1919.2765804310059, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 1.2903225806451613e-05, "muon_update_rms": 0.12527814507484436, "muon_weight_rms": 0.014550899155437946}
++{"time_unix": 1796301353.6819613, "event": "train", "step": 10, "tokens": 1638400, "stage": "stable-L2", "loss": 9.298837661743164, "averaged_steps": 9, "lr": 9.677419354838708e-05, "grad_norm": 1.0693695545196533, "tokens_per_second": 1707.902867743452, "candidate_min": 10240, "candidate_max": 10240, "muon_lr": 0.00012903225806451613, "muon_update_rms": 0.1596767008304596, "muon_weight_rms": 0.014577425085008144}
+diff --git a/model.py b/model.py
+index 4e1fcc0..5a9fb11 100644
+--- a/model.py
++++ b/model.py
+@@ -50,6 +50,15 @@ class MiniPLEConfig:
+     rope_base: float = 10_000.0
+     rms_eps: float = 1e-6
+ 
++    # Add n-gram parameters.
++    # Causal hashed n-gram memory (disabled by default for v2 compatibility).
++    ngram_order: int = 1                # 1 = off, 2 = bigrams, 3 = bigrams + trigrams
++    ngram_vocab_size: int = 0           # e.g., 131_071; 0 disables n-gram table
++    ngram_dim: int = 64
++    ngram_num_hashes: int = 2
++    ngram_inject: str = "ple"           # "ple" (inject in _build_ple) or "embed" (inject in x)
++    ngram_max_infer_batch: int = 128    # static buffer width for KVGenerator / CUDA Graph
++
+     # auto: FlashAttention-2 on compatible CUDA, else PyTorch SDPA
+     # flash: require FlashAttention-2
+     # sdpa: force PyTorch SDPA
+@@ -98,6 +107,19 @@ class MiniPLEConfig:
+             raise ValueError("attn_backend must be one of: auto, flash, sdpa")
+         if self.loss_backend not in {"auto", "torch", "liger", "chunked"}:
+             raise ValueError("loss_backend must be one of: auto, torch, liger, chunked")
++        if self.ngram_order < 1:
++            raise ValueError("ngram_order must be >= 1")
++        if self.ngram_vocab_size < 0:
++            raise ValueError("ngram_vocab_size must be >= 0")
++        if (self.ngram_order > 1) != (self.ngram_vocab_size > 0):
++            raise ValueError(
++                "Enable n-grams by setting both ngram_order >= 2 and ngram_vocab_size > 0"
++            )
++        if self.ngram_vocab_size > 0:
++            if self.ngram_dim <= 0 or self.ngram_num_hashes <= 0 or self.ngram_max_infer_batch <= 0:
++                raise ValueError("ngram_dim, ngram_num_hashes, and ngram_max_infer_batch must be positive")
++            if self.ngram_inject not in {"ple", "embed"}:
++                raise ValueError("ngram_inject must be 'ple' or 'embed'")
+ 
+ 
+ class RotaryEmbedding(nn.Module):
+@@ -273,6 +295,67 @@ class MiniPLEBlock(nn.Module):
+         x = x + self.ple(x, ple).to(x.dtype)
+         return x
+ 
++class CausalNGramEmbedding(nn.Module):
++    """Deterministic causal multi-hash n-gram table with low-rank projection."""
++
++    def __init__(self, cfg: MiniPLEConfig):
++        super().__init__()
++        self.cfg = cfg
++        self.ngram_order = cfg.ngram_order
++        self.ngram_vocab_size = cfg.ngram_vocab_size
++        self.num_hashes = cfg.ngram_num_hashes
++        self.pad_id = cfg.vocab_size
++
++        out_dim = (
++            cfg.n_layers * cfg.ple_dim
++            if cfg.ngram_inject == "ple"
++            else cfg.d_model
++        )
++        # Dense nn.Embedding -> routed automatically to auxiliary AdamW in MuonAdamW.
++        self.embedding = nn.Embedding(cfg.ngram_vocab_size, cfg.ngram_dim)
++        self.norm = nn.RMSNorm(cfg.ngram_dim, eps=cfg.rms_eps)
++        # 2D nn.Linear -> routed automatically to Muon in MuonAdamW.
++        self.proj = nn.Linear(cfg.ngram_dim, out_dim, bias=False)
++
++        # Deterministic odd multipliers / seeds for each (order k, hash h).
++        n_orders = cfg.ngram_order - 1
++        seeds = torch.empty((n_orders, cfg.ngram_num_hashes), dtype=torch.int64)
++        mults = torch.empty((n_orders, cfg.ngram_num_hashes), dtype=torch.int64)
++        xors = torch.empty((n_orders, cfg.ngram_num_hashes), dtype=torch.int64)
++        for oi in range(n_orders):
++            for hi in range(cfg.ngram_num_hashes):
++                idx = oi * cfg.ngram_num_hashes + hi + 1
++                seeds[oi, hi] = (0x9E3779B1 * idx) | 1
++                mults[oi, hi] = (1_000_003 + 97_531 * idx) | 1
++                xors[oi, hi] = (2_654_435_761 + 193_939 * idx) | 1
++        self.register_buffer("_seeds", seeds, persistent=False)
++        self.register_buffer("_mults", mults, persistent=False)
++        self.register_buffer("_xors", xors, persistent=False)
++
++    def forward(self, full_ids: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
++        """full_ids has shape [B, T + (ngram_order - 1)] with causal left history."""
++        n = self.ngram_order
++        t = full_ids.size(1) - (n - 1)
++        acc = None
++        total_lookups = (n - 1) * self.num_hashes
++
++        for oi, k in enumerate(range(2, n + 1)):
++            start = n - k
++            for hi in range(self.num_hashes):
++                h = self._seeds[oi, hi]
++                m = self._mults[oi, hi]
++                xm = self._xors[oi, hi]
++                # Polynomial + XOR mixing in int64, safe under torch.compile(fullgraph=True).
++                acc_h = full_ids.new_full((full_ids.size(0), t), 0) + h
++                for j in range(k):
++                    tok = full_ids[:, start + j : start + j + t]
++                    acc_h = (acc_h * m + (tok + 1)) ^ (tok * xm)
++                bucket = torch.remainder(acc_h, self.ngram_vocab_size)
++                emb = self.embedding(bucket).to(dtype=target_dtype)
++                acc = emb if acc is None else acc + emb
++
++        acc = acc * (1.0 / math.sqrt(total_lookups))
++        return self.proj(self.norm(acc).to(dtype=target_dtype))
+ 
+ class MiniPLE(nn.Module):
+     """
+@@ -298,6 +381,20 @@ class MiniPLE(nn.Module):
+         self.ple_context_proj = nn.Linear(
+             cfg.d_model, cfg.n_layers * cfg.ple_dim, bias=False
+         )
++        self.ngram = (
++            CausalNGramEmbedding(cfg) if cfg.ngram_vocab_size > 0 else None
++        )
++        if self.ngram is not None:
++            # Non-persistent GPU history buffer for KVGenerator prefill/decode CUDA Graphs.
++            self.register_buffer(
++                "_ngram_cache",
++                torch.full(
++                    (cfg.ngram_max_infer_batch, cfg.ngram_order - 1),
++                    cfg.vocab_size,
++                    dtype=torch.long,
++                ),
++                persistent=False,
++            )
+ 
+         self.blocks = nn.ModuleList(
+             [
+@@ -329,10 +426,12 @@ class MiniPLE(nn.Module):
+             nn.init.normal_(module.weight, mean=0.0, std=0.02)
+ 
+     def _zero_init_residual_projections(self) -> None:
+-        # Residual branches start as identity paths, as in the speedrun-inspired recipe.
+         for block in self.blocks:
+             nn.init.zeros_(block.attn.out_proj.weight)
+             nn.init.zeros_(block.mlp.fc2.weight)
++        if self.ngram is not None:
++            # Start as an exact identity perturbation at step 0.
++            nn.init.zeros_(self.ngram.proj.weight)
+ 
+     def num_parameters(self) -> int:
+         return sum(p.numel() for p in self.parameters() if p.requires_grad)
+@@ -349,7 +448,33 @@ class MiniPLE(nn.Module):
+                 return x.to(dtype=target_dtype)
+         return x
+ 
+-    def _build_ple(self, input_ids: torch.Tensor, token_emb: torch.Tensor) -> torch.Tensor:
++    def _prepend_ngram_history(
++        self, input_ids: torch.Tensor, cache_lengths: Optional[torch.Tensor]
++    ) -> torch.Tensor:
++        hist_len = self.cfg.ngram_order - 1
++        b = input_ids.size(0)
++        pad = input_ids.new_full((b, hist_len), self.cfg.vocab_size)
++        if cache_lengths is None:
++            # Training & validation: never touches _ngram_cache (stateless, causal).
++            return torch.cat((pad, input_ids), dim=1)
++        if b > self._ngram_cache.size(0):
++            raise ValueError(
++                f"batch_size {b} exceeds ngram_max_infer_batch={self._ngram_cache.size(0)}"
++            )
++        # GPU-only branchless reset when KVGenerator calls self.lengths.zero_().
++        is_start = (cache_lengths == 0).unsqueeze(1)
++        hist = torch.where(is_start, pad, self._ngram_cache[:b])
++        full_ids = torch.cat((hist, input_ids), dim=1)
++        # Static-address in-place update: compatible with torch.compile + CUDAGraph.
++        self._ngram_cache[:b].copy_(full_ids[:, -hist_len:])
++        return full_ids
++
++    def _build_ple(
++        self,
++        input_ids: torch.Tensor,
++        token_emb: torch.Tensor,
++        ngram_ple: Optional[torch.Tensor] = None,
++    ) -> torch.Tensor:
+         b, t = input_ids.shape
+         static = self.ple_embedding(input_ids).to(dtype=token_emb.dtype).view(
+             b, t, self.cfg.n_layers, self.cfg.ple_dim
+@@ -357,7 +482,10 @@ class MiniPLE(nn.Module):
+         contextual = self.ple_context_proj(self.ple_context_norm(token_emb)).view(
+             b, t, self.cfg.n_layers, self.cfg.ple_dim
+         )
+-        return (static + contextual) * (1.0 / math.sqrt(2.0))
++        ple = (static + contextual) * (1.0 / math.sqrt(2.0))
++        if ngram_ple is not None:
++            ple = ple + ngram_ple.view(b, t, self.cfg.n_layers, self.cfg.ple_dim)
++        return ple
+ 
+     def _decoder(self, input_ids: torch.Tensor, kv_cache=None, cache_lengths=None) -> torch.Tensor:
+         _, t = input_ids.shape
+@@ -368,8 +496,17 @@ class MiniPLE(nn.Module):
+ 
+         token_emb = self._cast_embedding_activation(self.token_embedding(input_ids))
+         x = token_emb * math.sqrt(self.cfg.d_model)
+-        # Split once so backward assembles layer gradients together.
+-        layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
++
++        ngram_ple = None
++        if self.ngram is not None:
++            full_ids = self._prepend_ngram_history(input_ids, cache_lengths)
++            ngram_out = self.ngram(full_ids, token_emb.dtype)
++            if self.cfg.ngram_inject == "ple":
++                ngram_ple = ngram_out
++            else:
++                x = x + ngram_out
++
++        layer_ples = self._build_ple(input_ids, token_emb, ngram_ple=ngram_ple).unbind(dim=2)
+         mask = self.local_mask[:t, :t]
+ 
+         for index, (block, layer_ple) in enumerate(zip(self.blocks, layer_ples)):
+@@ -524,6 +661,27 @@ class MiniPLE(nn.Module):
+         logits = F.linear(hidden, self.token_embedding.weight)
+         return {"loss": loss, "logits": logits}
+ 
++    def parameter_inventory(self) -> dict[str, int]:
++        unique_all = {id(p): p for p in self.parameters()}
++        total = sum(p.numel() for p in unique_all.values())
++        trainable = sum(p.numel() for p in unique_all.values() if p.requires_grad)
++        ngram_params = (
++            sum(p.numel() for p in self.ngram.parameters()) if self.ngram is not None else 0
++        )
++        # Active parameters per token: exclude non-accessed rows of lookup tables.
++        inactive_embed = (self.cfg.vocab_size - 1) * (self.cfg.n_layers * self.cfg.ple_dim)
++        if self.ngram is not None:
++            lookups = (self.cfg.ngram_order - 1) * self.cfg.ngram_num_hashes
++            inactive_embed += max(0, self.cfg.ngram_vocab_size - lookups) * self.cfg.ngram_dim
++        buffer_bytes = sum(b.numel() * b.element_size() for b in self.buffers())
++        return {
++            "total_parameters": total,
++            "trainable_parameters": trainable,
++            "deployed_parameters": total,
++            "ngram_parameters": ngram_params,
++            "active_parameters_per_token": total - inactive_embed,
++            "parameter_free_buffer_bytes": buffer_bytes,
++        }
+ 
+ if __name__ == "__main__":
+     model = MiniPLE()
+diff --git a/scripts/pilot_ngram_bigram.sbatch b/scripts/pilot_ngram_bigram.sbatch
+new file mode 100644
+index 0000000..d8932cc
+--- /dev/null
++++ b/scripts/pilot_ngram_bigram.sbatch
+@@ -0,0 +1,84 @@
++#!/bin/bash
++#SBATCH --job-name=ngram-bigram-pilot
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=02:00:00
++#SBATCH --output=ngram-bigram-pilot-%j.log
++
++set -euo pipefail
++
++ROOT=/leonardo_work/IscrC_TBSP/egnald
++cd "$ROOT/miniple-ngram-pilot"
++
++export OMP_NUM_THREADS=4
++export TORCHINDUCTOR_COMPILE_THREADS=4
++export PYTHONUNBUFFERED=1
++
++PYTHON="$ROOT/miniple-ngram-pilot/.venv/bin/python"
++DATA="$ROOT/miniple-looped-review/data/ultrafineweb_3b"
++OUT="experiments/exp-ngram-bigram/pilot_500steps"
++
++test -x "$PYTHON"
++test -d "$DATA"
++test ! -e "$OUT"
++
++mkdir -p "$OUT"
++
++git rev-parse HEAD > "$OUT/git_commit.txt"
++git diff --binary > "$OUT/code_changes.patch"
++nvidia-smi > "$OUT/gpu_info.txt"
++
++# Verify GPU availability
++"$PYTHON" -c '
++import torch
++assert torch.cuda.is_available(), "CUDA unavailable"
++print("GPU:", torch.cuda.get_device_name(0))
++'
++
++# Run Gianmaria's correctness tests
++"$PYTHON" -m unittest discover \
++  -s tests -p 'test_ngram.py' -v
++
++# Run the actual GPU pilot
++"$PYTHON" -u train.py \
++  --data-dir "$DATA" \
++  --out-dir "$OUT" \
++  --ple-dim 64 \
++  --ngram-order 2 \
++  --ngram-vocab-size 131071 \
++  --ngram-dim 64 \
++  --ngram-hashes 2 \
++  --ngram-inject ple \
++  --stage1-tokens 2100000000 \
++  --decay-tokens 900000000 \
++  --mix-start-tokens 1500000000 \
++  --micro-batch 20 \
++  --grad-accum 4 \
++  --seq-len 2048 \
++  --lr 7.5e-4 \
++  --muon-lr 1e-3 \
++  --weight-decay 0.2 \
++  --grad-clip 0.2 \
++  --warmup-tokens 10000000 \
++  --attn flash \
++  --loss-backend liger \
++  --dtype bf16 \
++  --device cuda \
++  --sampled-softmax pr360 \
++  --full-softmax-at-decay \
++  --compile \
++  --compile-mode max-autotune-no-cudagraphs \
++  --grad-checkpointing \
++  --log-interval 10 \
++  --eval-interval 250 \
++  --eval-sequences 128 \
++  --save-interval 0 \
++  --pilot-steps 500 \
++  --seed 1337 \
++  2>&1 | tee "$OUT/train.log"
++
+diff --git a/tests/test_ngram.py b/tests/test_ngram.py
+new file mode 100644
+index 0000000..0daa974
+--- /dev/null
++++ b/tests/test_ngram.py
+@@ -0,0 +1,112 @@
++import unittest
++import torch
++
++from model import MiniPLE, MiniPLEConfig
++from muon import MuonAdamW
++
++
++def small_cfg(**overrides) -> MiniPLEConfig:
++    base = dict(
++        vocab_size=256,
++        max_seq_len=64,
++        n_layers=2,
++        d_model=64,
++        d_ff=128,
++        n_heads=4,
++        n_kv_heads=2,
++        head_dim=16,
++        local_window=16,
++        attention_pattern="GL",
++        ple_dim=16,
++        attn_backend="sdpa",
++        loss_backend="chunked",
++        ngram_order=3,
++        ngram_vocab_size=1021,
++        ngram_dim=16,
++        ngram_num_hashes=2,
++        ngram_inject="ple",
++        ngram_max_infer_batch=8,
++    )
++    base.update(overrides)
++    return MiniPLEConfig(**base)
++
++
++class TestCausalNGram(unittest.TestCase):
++    def test_causality(self):
++        torch.manual_seed(0)
++        model = MiniPLE(small_cfg()).eval()
++        # Non-zero proj so n-gram branch actively contributes.
++        torch.nn.init.normal_(model.ngram.proj.weight, std=0.05)
++
++        x1 = torch.randint(0, 256, (2, 16))
++        x2 = x1.clone()
++        x2[:, 9] = (x2[:, 9] + 1) % 256
++
++        with torch.no_grad():
++            l1 = model(x1, return_logits=True)["logits"]
++            l2 = model(x2, return_logits=True)["logits"]
++
++        torch.testing.assert_close(l1[:, :9], l2[:, :9], atol=0.0, rtol=0.0)
++        self.assertGreater((l1[:, 9:] - l2[:, 9:]).abs().max().item(), 1e-4)
++
++    def test_history_chunk_equivalence(self):
++        torch.manual_seed(1)
++        model = MiniPLE(small_cfg()).eval()
++        torch.nn.init.normal_(model.ngram.proj.weight, std=0.05)
++
++        seq = torch.randint(0, 256, (2, 11))
++        full_ref = model._prepend_ngram_history(seq, cache_lengths=None)
++        ref_out = model.ngram(full_ref, torch.float32)
++
++        # Simulate KVGenerator: prefill chunks of 4, 4, 2, then 1-token decode.
++        lengths = torch.zeros(2, dtype=torch.int32)
++        pieces = []
++        for start, end in ((0, 4), (4, 8), (8, 10), (10, 11)):
++            chunk = seq[:, start:end]
++            full_c = model._prepend_ngram_history(chunk, cache_lengths=lengths)
++            pieces.append(model.ngram(full_c, torch.float32))
++            lengths.add_(end - start)
++        cached_out = torch.cat(pieces, dim=1)
++        torch.testing.assert_close(ref_out, cached_out, atol=1e-6, rtol=1e-6)
++
++        # Simulate a second generate() call after lengths.zero_().
++        lengths.zero_()
++        seq2 = torch.randint(0, 256, (2, 5))
++        ref2 = model.ngram(model._prepend_ngram_history(seq2, None), torch.float32)
++        got2 = model.ngram(model._prepend_ngram_history(seq2, lengths), torch.float32)
++        torch.testing.assert_close(ref2, got2, atol=1e-6, rtol=1e-6)
++
++    def test_muon_gradients_and_checkpoint_compat(self):
++        torch.manual_seed(2)
++        model = MiniPLE(small_cfg())
++        opt = MuonAdamW(model, lr=6e-4, muon_lr=8e-4, weight_decay=0.1, betas=(0.9, 0.95))
++        x = torch.randint(0, 256, (2, 16))
++        y = torch.randint(0, 256, (2, 16))
++
++        loss = model(x, y)
++        loss.backward()
++        self.assertIsNotNone(model.ngram.proj.weight.grad)
++        self.assertTrue(torch.isfinite(model.ngram.proj.weight.grad).all())
++        opt.step()
++        opt.zero_grad(set_to_none=True)
++
++        # Second step ensures ngram.embedding receives non-zero grads once proj != 0.
++        loss2 = model(x, y)
++        loss2.backward()
++        self.assertGreater(model.ngram.embedding.weight.grad.abs().sum().item(), 0.0)
++
++        # Legacy v2 config dict without n-gram keys must still load cleanly.
++        legacy = MiniPLEConfig.from_checkpoint({"architecture_version": 2})
++        self.assertEqual(legacy.ngram_vocab_size, 0)
++
++    def test_protocol_parameter_band(self):
++        # Verify full-scale candidate stays strictly within ±10% band.
++        cfg = MiniPLEConfig(ngram_order=2, ngram_vocab_size=131_071, ngram_dim=64, ngram_num_hashes=2)
++        inv = MiniPLE(cfg).parameter_inventory()
++        self.assertGreaterEqual(inv["total_parameters"], 131_846_415)
++        self.assertLessEqual(inv["total_parameters"], 161_145_617)
++        self.assertEqual(inv["total_parameters"], 154_958_352)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file
+diff --git a/train.py b/train.py
+index 05c24f6..41c80fe 100644
+--- a/train.py
++++ b/train.py
+@@ -15,6 +15,7 @@ from typing import Any
+ import numpy as np
+ import torch
+ import torch.nn as nn
++import torch._dynamo
+ 
+ from model import MiniPLE, MiniPLEConfig
+ from muon import MuonAdamW
+@@ -221,6 +222,15 @@ def parse_args():
+ 
+     p.add_argument("--seed", type=int, default=1337)
+     p.add_argument("--resume", type=Path, default=None)
++    p.add_argument("--pilot-steps", type=int, default=None, help="Stop after N cumulative updates, preserving the full schedule")
++    
++    # Track A: optional causal n-gram memory and PLE dimension for iso-param ablations.
++    p.add_argument("--ple-dim", type=int, default=64)
++    p.add_argument("--ngram-order", type=int, default=1)
++    p.add_argument("--ngram-vocab-size", type=int, default=0)
++    p.add_argument("--ngram-dim", type=int, default=64)
++    p.add_argument("--ngram-hashes", type=int, default=2)
++    p.add_argument("--ngram-inject", choices=["ple", "embed"], default="ple")
+     return p.parse_args()
+ 
+ 
+@@ -256,6 +266,10 @@ def autocast_context(device: torch.device, dtype: torch.dtype):
+ 
+ def make_optimizer(model: nn.Module, args, device: torch.device):
+     """Muon for hidden matrices; fused auxiliary AdamW for embeddings/norms."""
++    if args.compile:
++        torch._dynamo.config.recompile_limit = max(
++            torch._dynamo.config.recompile_limit, 32
++        )
+     opt = MuonAdamW(
+         model, lr=args.lr, muon_lr=args.muon_lr,
+         weight_decay=args.weight_decay, betas=(args.beta1, args.beta2),
+@@ -505,20 +519,56 @@ def main():
+     prepared_files = meta.get("files", {})
+     ckpt = None
+     if args.resume is not None:
+-        # Check optimizer format before constructing the model.
+         ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+         if ckpt.get("optimizer", {}).get("muon_version") != 1:
+             raise ValueError("Resume requires a MuonAdamW v1 checkpoint")
+         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
+         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
+             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
++        for cli_name, cfg_name in (
++            ("ple_dim", "ple_dim"),
++            ("ngram_order", "ngram_order"),
++            ("ngram_vocab_size", "ngram_vocab_size"),
++            ("ngram_dim", "ngram_dim"),
++            ("ngram_hashes", "ngram_num_hashes"),
++            ("ngram_inject", "ngram_inject"),
++        ):
++            if getattr(args, cli_name) != getattr(cfg, cfg_name):
++                raise ValueError(
++                    f"Resume architecture mismatch for --{cli_name.replace('_', '-')}: "
++                    f"checkpoint={getattr(cfg, cfg_name)}, cli={getattr(args, cli_name)}"
++                )
+     else:
+-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
++        cfg = MiniPLEConfig(
++            vocab_size=vocab_size,
++            max_seq_len=args.seq_len,
++            ple_dim=args.ple_dim,
++            ngram_order=args.ngram_order,
++            ngram_vocab_size=args.ngram_vocab_size,
++            ngram_dim=args.ngram_dim,
++            ngram_num_hashes=args.ngram_hashes,
++            ngram_inject=args.ngram_inject,
++        )
+     cfg.attn_backend = args.attn
+     cfg.loss_backend = args.loss_backend
+     cfg.gradient_checkpointing = args.grad_checkpointing
+     cfg.ce_chunk_size = args.ce_chunk_size
+     raw_model = MiniPLE(cfg).to(device)
++    inv = raw_model.parameter_inventory()
++    in_band = 131_846_415 <= inv["total_parameters"] <= 161_145_617
++    print(
++        f"parameters: total={inv['total_parameters']:,} "
++        f"(trainable={inv['trainable_parameters']:,}, "
++        f"ngram={inv['ngram_parameters']:,}, "
++        f"active/tok={inv['active_parameters_per_token']:,}, "
++        f"buffers={inv['parameter_free_buffer_bytes'] / 1024:.1f} KiB, "
++        f"protocol_band={'OK' if in_band else 'OUT_OF_BAND'})"
++    )
++    if cfg.ngram_vocab_size > 0:
++        print(
++            f"n-gram memory: order={cfg.ngram_order}, vocab={cfg.ngram_vocab_size:,}, "
++            f"dim={cfg.ngram_dim}, hashes={cfg.ngram_num_hashes}, inject={cfg.ngram_inject}"
++        )
+     print(f"device: {device}; autocast dtype: {dtype}")
+     print(
+         f"trainable parameters: {raw_model.num_parameters():,} "
+@@ -775,9 +825,14 @@ def main():
+     log_metrics(args.out_dir, "start", step=start_step, total_steps=total_steps,
+                 resume=str(args.resume) if args.resume else None,
+                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+-                model_config=asdict(cfg), schedule=schedule)
++                model_config=asdict(cfg), schedule=schedule,
++                parameter_inventory=inv)
++
++    stop_step = total_steps if args.pilot_steps is None else args.pilot_steps
++    if not start_step < stop_step <= total_steps:
++        raise ValueError("Invalid pilot stopping point or resume step")
+ 
+-    for step in range(start_step, total_steps):
++    for step in range(start_step, stop_step):
+         lr_stage = "stable" if step < stage1_steps else "decay"
+         if step < mix_start_steps:
+             data_stage = "L2"
+@@ -930,6 +985,14 @@ def main():
+             )
+             save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+ 
++    if args.pilot_steps is not None:
++        states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
++        pilot_path = args.out_dir / "pilot_last.pt"
++        save_checkpoint(pilot_path, raw_model, optimizer, stop_step - 1, states, args, schedule, scaler)
++        print(f"PILOT COMPLETE: {stop_step} updates; saved {pilot_path}")
++        log_metrics(args.out_dir, "pilot_complete", step=stop_step, tokens=stop_step * tokens_per_step, checkpoint=str(pilot_path))
++        return
++
+     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
+     final_path = args.out_dir / "final_l3_mix.pt"
+     save_checkpoint(final_path, raw_model, optimizer, total_steps - 1, states, args, schedule, scaler)

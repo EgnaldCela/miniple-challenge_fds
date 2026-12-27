@@ -1,0 +1,1183 @@
+diff --git a/apply_timestep_scaling.py b/apply_timestep_scaling.py
+new file mode 100644
+index 0000000..f6a4710
+--- /dev/null
++++ b/apply_timestep_scaling.py
+@@ -0,0 +1,158 @@
++#!/usr/bin/env python3
++"""Guarded, reviewable timestep-scaling patch for MiniPLE looped-stack worktree.
++
++Usage (Python >= 3.10):
++  python apply_timestep_scaling.py          # dry-run, prints unified diffs
++  python apply_timestep_scaling.py --apply  # verifies all anchors, then writes
++
++Only model.py and train.py are changed; optimizer already routes 1D vectors to AdamW.
++"""
++from __future__ import annotations
++
++import argparse
++import difflib
++from pathlib import Path
++
++
++def replace_once(text: str, old: str, new: str, path: str) -> str:
++    count = text.count(old)
++    if count != 1:
++        raise ValueError(f"Expected exactly one occurrence in {path}, got {count}: {old[:110]!r}")
++    return text.replace(old, new, 1)
++
++
++def change_model(original: str) -> str:
++    name = 'model.py'
++    s = original
++
++    s = replace_once(s,
++        '    loop_repeats: int = 1\n',
++        '    loop_repeats: int = 1\n'
++        '    # Enable learned per-pass scaling of the MLP residual in the repeated stack.\n'
++        '    loop_timestep_scaling: bool = False\n', name)
++
++    s = replace_once(s,
++        '        if self.loop_repeats < 1:\n'
++        '            raise ValueError("loop_repeats must be >= 1")\n',
++        '        if self.loop_repeats < 1:\n'
++        '            raise ValueError("loop_repeats must be >= 1")\n'
++        '        if self.loop_timestep_scaling and self.loop_repeats < 2:\n'
++        '            raise ValueError("timestep scaling requires loop_repeats >= 2")\n', name)
++
++    # Keep default-off models parameter/state_dict compatible and preserve base RNG.
++    s = replace_once(s,
++        '        self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)\n',
++        '        # New parameters are allocated ONLY when enabled, and torch.ones\n'
++        '        # consumes no random numbers. Shape: [pass, block-in-loop, width].\n'
++        '        self.loop_mlp_scales = (\n'
++        '            nn.Parameter(torch.ones(cfg.loop_repeats, cfg.loop_end - cfg.loop_start, cfg.d_model))\n'
++        '            if cfg.loop_timestep_scaling else None\n'
++        '        )\n'
++        '        self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)\n', name)
++
++    s = replace_once(s,
++        '        kv_cache=None,\n'
++        '        cache_lengths=None,\n'
++        '    ) -> torch.Tensor:\n'
++        '        x = x + self.attn(x, local_mask, kv_cache, cache_lengths).to(x.dtype)\n'
++        '        x = x + self.mlp(x).to(x.dtype)\n'
++        '        x = x + self.ple(x, ple).to(x.dtype)\n',
++        '        kv_cache=None,\n'
++        '        cache_lengths=None,\n'
++        '        mlp_scale: Optional[torch.Tensor] = None,\n'
++        '    ) -> torch.Tensor:\n'
++        '        x = x + self.attn(x, local_mask, kv_cache, cache_lengths).to(x.dtype)\n'
++        '        mlp_update = self.mlp(x)\n'
++        '        if mlp_scale is not None:\n'
++        '            mlp_update = mlp_update * mlp_scale.to(dtype=mlp_update.dtype)\n'
++        '        x = x + mlp_update.to(x.dtype)\n'
++        '        x = x + self.ple(x, ple).to(x.dtype)\n', name)
++
++    s = replace_once(s,
++        '            # Reuse the same layer-specific PLE for both visits: no extra params.\n'
++        '            layer_ple = layer_ples[block_index]\n'
++        '            if self.cfg.gradient_checkpointing and self.training:\n'
++        '                x = checkpoint(block, x, layer_ple, mask, use_reentrant=False)\n'
++        '            else:\n'
++        '                x = block(x, layer_ple, mask,\n'
++        '                          kv_cache[execution_index] if kv_cache is not None else None,\n'
++        '                          cache_lengths)\n',
++        '            # Reuse the same layer-specific PLE for both visits: no extra params.\n'
++        '            layer_ple = layer_ples[block_index]\n'
++        '            mlp_scale = None\n'
++        '            if self.loop_mlp_scales is not None:\n'
++        '                span = self.cfg.loop_end - self.cfg.loop_start\n'
++        '                offset = execution_index - self.cfg.loop_start\n'
++        '                if 0 <= offset < span * self.cfg.loop_repeats:\n'
++        '                    pass_idx, layer_idx = divmod(offset, span)\n'
++        '                    mlp_scale = self.loop_mlp_scales[pass_idx, layer_idx]\n'
++        '            if self.cfg.gradient_checkpointing and self.training:\n'
++        '                # Pass scale as an explicit tensor argument to checkpoint.\n'
++        '                # Avoid closures that capture a changing `block` variable.\n'
++        '                x = checkpoint(block, x, layer_ple, mask, None, None, mlp_scale,\n'
++        '                               use_reentrant=False)\n'
++        '            else:\n'
++        '                x = block(x, layer_ple, mask,\n'
++        '                          kv_cache[execution_index] if kv_cache is not None else None,\n'
++        '                          cache_lengths, mlp_scale=mlp_scale)\n', name)
++
++    return s
++
++
++def change_train(original: str) -> str:
++    name = 'train.py'
++    s = original
++    s = replace_once(s,
++        '    p.add_argument("--eval-interval", type=int, default=250)\n',
++        '    p.add_argument("--loop-timestep-scaling", action="store_true",\n'
++        '                   help="learn per-iteration MLP residual scales in repeated blocks")\n'
++        '    p.add_argument("--eval-interval", type=int, default=250)\n', name)
++
++    s = replace_once(s,
++        '            raise ValueError("Resume looping configuration mismatch")\n',
++        '            raise ValueError("Resume looping configuration mismatch")\n'
++        '        if cfg.loop_timestep_scaling != args.loop_timestep_scaling:\n'
++        '            raise ValueError("Resume timestep-scaling configuration mismatch")\n', name)
++
++    s = replace_once(s,
++        '                            loop_repeats=args.loop_repeats)\n',
++        '                            loop_repeats=args.loop_repeats,\n'
++        '                            loop_timestep_scaling=args.loop_timestep_scaling)\n', name)
++    return s
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--apply', action='store_true')
++    args = parser.parse_args()
++
++    transforms = {'model.py': change_model, 'train.py': change_train}
++    revised = {}
++    for filename, transform in transforms.items():
++        p = Path(filename)
++        if not p.is_file():
++            raise FileNotFoundError(f"Missing {filename}; run from miniple-timestep-review")
++        original = p.read_text()
++        updated = transform(original)
++        compile(updated, filename, 'exec')
++        revised[p] = (original, updated)
++
++    # Do all validation before writing anything.
++    if args.apply:
++        for p, (_, updated) in revised.items():
++            p.write_text(updated)
++            print('Updated:', p)
++        print('Patch applied; inspect git diff and run CPU tests.')
++    else:
++        for p, (original, updated) in revised.items():
++            diff = difflib.unified_diff(
++                original.splitlines(keepends=True),
++                updated.splitlines(keepends=True),
++                fromfile=str(p), tofile=f'{p} (proposed)'
++            )
++            print(''.join(diff), end='')
++        print('\nDRY RUN ONLY: nothing has been changed. Rerun with --apply to write.')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/inference.py b/inference.py
+index 667e44a..ce192ad 100644
+--- a/inference.py
++++ b/inference.py
+@@ -40,7 +40,7 @@ class KVGenerator:
+         shape = (batch_size, model.cfg.max_seq_len, model.cfg.n_kv_heads, model.cfg.head_dim)
+         self.cache = [(torch.empty(shape, device=weight.device, dtype=weight.dtype),
+                        torch.empty(shape, device=weight.device, dtype=weight.dtype))
+-                      for _ in model.blocks]
++                      for _ in model.execution_plan]
+         self.token = torch.zeros((batch_size, 1), device=weight.device, dtype=torch.long)
+         self.decode = (torch.compile(model.forward_cached, fullgraph=True, dynamic=False,
+                                      mode="max-autotune-no-cudagraphs")
+diff --git a/model.py b/model.py
+index 4e1fcc0..9c9d476 100644
+--- a/model.py
++++ b/model.py
+@@ -65,6 +65,13 @@ class MiniPLEConfig:
+ 
+     gradient_checkpointing: bool = False
+ 
++    # 0-based half-open middle-stack interval. Defaults preserve the reference.
++    loop_start: int = 6
++    loop_end: int = 12
++    loop_repeats: int = 1
++    # Enable learned per-pass scaling of the MLP residual in the repeated stack.
++    loop_timestep_scaling: bool = False
++
+     @classmethod
+     def from_checkpoint(cls, config: dict) -> "MiniPLEConfig":
+         if config.get("architecture_version") != 2:
+@@ -92,6 +99,13 @@ class MiniPLEConfig:
+             raise ValueError("head_dim must be even for RoPE")
+         if len(self.attention_pattern) != self.n_layers or set(self.attention_pattern) - {"L", "G"}:
+             raise ValueError("attention_pattern must contain one L or G per layer")
++        if self.loop_repeats < 1:
++            raise ValueError("loop_repeats must be >= 1")
++        if self.loop_timestep_scaling and self.loop_repeats < 2:
++            raise ValueError("timestep scaling requires loop_repeats >= 2")
++        # The interval matters only when looping is enabled.
++        if self.loop_repeats > 1 and not (0 <= self.loop_start < self.loop_end <= self.n_layers):
++            raise ValueError("Invalid loop interval: require 0 <= start < end <= n_layers")
+         if not isinstance(self.global_nope, bool):
+             raise ValueError("global_nope must be a boolean")
+         if self.attn_backend not in {"auto", "flash", "sdpa"}:
+@@ -267,9 +281,13 @@ class MiniPLEBlock(nn.Module):
+         local_mask: Optional[torch.Tensor],
+         kv_cache=None,
+         cache_lengths=None,
++        mlp_scale: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         x = x + self.attn(x, local_mask, kv_cache, cache_lengths).to(x.dtype)
+-        x = x + self.mlp(x).to(x.dtype)
++        mlp_update = self.mlp(x)
++        if mlp_scale is not None:
++            mlp_update = mlp_update * mlp_scale.to(dtype=mlp_update.dtype)
++        x = x + mlp_update.to(x.dtype)
+         x = x + self.ple(x, ple).to(x.dtype)
+         return x
+ 
+@@ -305,6 +323,23 @@ class MiniPLE(nn.Module):
+                 for kind in cfg.attention_pattern
+             ]
+         )
++        # Each entry is an index into self.blocks, not a new block/parameter.
++        # For repeats=2, blocks 7-12 execute twice as a STACK (not layerwise).
++        self.execution_plan = (
++            tuple(range(cfg.n_layers))
++            if cfg.loop_repeats == 1
++            else (
++                tuple(range(cfg.loop_start))
++                + tuple(range(cfg.loop_start, cfg.loop_end)) * cfg.loop_repeats
++                + tuple(range(cfg.loop_end, cfg.n_layers))
++            )
++        )
++        # New parameters are allocated ONLY when enabled, and torch.ones
++        # consumes no random numbers. Shape: [pass, block-in-loop, width].
++        self.loop_mlp_scales = (
++            nn.Parameter(torch.ones(cfg.loop_repeats, cfg.loop_end - cfg.loop_start, cfg.d_model))
++            if cfg.loop_timestep_scaling else None
++        )
+         self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
+ 
+         # Shared local-causal mask for the portable SDPA fallback only.
+@@ -372,12 +407,31 @@ class MiniPLE(nn.Module):
+         layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
+         mask = self.local_mask[:t, :t]
+ 
+-        for index, (block, layer_ple) in enumerate(zip(self.blocks, layer_ples)):
++        # For cached inference, repeated executions need DISTINCT KV caches
++        # even though they reuse the same learned block weights.
++        if kv_cache is not None and len(kv_cache) != len(self.execution_plan):
++            raise ValueError("KV cache count must match executed block count")
++
++        for execution_index, block_index in enumerate(self.execution_plan):
++            block = self.blocks[block_index]
++            # Reuse the same layer-specific PLE for both visits: no extra params.
++            layer_ple = layer_ples[block_index]
++            mlp_scale = None
++            if self.loop_mlp_scales is not None:
++                span = self.cfg.loop_end - self.cfg.loop_start
++                offset = execution_index - self.cfg.loop_start
++                if 0 <= offset < span * self.cfg.loop_repeats:
++                    pass_idx, layer_idx = divmod(offset, span)
++                    mlp_scale = self.loop_mlp_scales[pass_idx, layer_idx]
+             if self.cfg.gradient_checkpointing and self.training:
+-                x = checkpoint(block, x, layer_ple, mask, use_reentrant=False)
++                # Pass scale as an explicit tensor argument to checkpoint.
++                # Avoid closures that capture a changing `block` variable.
++                x = checkpoint(block, x, layer_ple, mask, None, None, mlp_scale,
++                               use_reentrant=False)
+             else:
+                 x = block(x, layer_ple, mask,
+-                          kv_cache[index] if kv_cache is not None else None, cache_lengths)
++                          kv_cache[execution_index] if kv_cache is not None else None,
++                          cache_lengths, mlp_scale=mlp_scale)
+ 
+         hidden = self.final_norm(x).to(x.dtype)
+         if cache_lengths is not None:
+diff --git a/muon.py b/muon.py
+index 732efd0..4af3ee5 100644
+--- a/muon.py
++++ b/muon.py
+@@ -66,7 +66,7 @@ class MuonAdamW(torch.optim.Optimizer):
+                 continue
+             if p.dtype != torch.float32:
+                 raise ValueError("MuonAdamW requires FP32 master parameters; use autocast")
+-            if id(p) in excluded or p.ndim < 2:
++            if id(p) in excluded or p.ndim < 2 or name == "loop_mlp_scales":
+                 auxiliary.append(p)
+                 aux_names.append(name)
+             else:
+diff --git a/scripts/pilot_looped.py b/scripts/pilot_looped.py
+new file mode 100644
+index 0000000..146c76b
+--- /dev/null
++++ b/scripts/pilot_looped.py
+@@ -0,0 +1,88 @@
++"""Single-update whole-model GPU smoke test. NOT a 3B-token experiment.
++
++Run only within a Slurm GPU allocation, after full CPU correctness tests pass:
++  .venv/bin/python -u scripts/pilot_looped.py
++
++Uses synthetic tokens to avoid changing/copying the professor's dataset.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++import time
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++import torch
++
++from model import MiniPLE, MiniPLEConfig
++from muon import MuonAdamW
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--micro-batch", type=int, default=2)
++    parser.add_argument("--seq-len", type=int, default=256)
++    parser.add_argument("--grad-accum", type=int, default=1)
++    parser.add_argument("--compile", action="store_true", help="exercise real training compiler path")
++    args = parser.parse_args()
++    if not 1 <= args.seq_len <= 2048 or args.micro_batch < 1 or args.grad_accum < 1:
++        parser.error("Require 1 <= seq-len <= 2048 and positive batches/accumulation")
++    if not torch.cuda.is_available():
++        raise SystemExit("GPU smoke test requires an allocated CUDA GPU")
++    torch.manual_seed(1337)
++    torch.cuda.manual_seed_all(1337)
++    torch.set_float32_matmul_precision("high")
++    cfg = MiniPLEConfig(loop_start=6, loop_end=12, loop_repeats=2,
++                        attn_backend="flash", loss_backend="liger")
++    model = MiniPLE(cfg).cuda().train()
++    count = model.num_parameters()
++    assert count == 146_496_016, count
++    assert len(model.execution_plan) == 24
++    optimizer = MuonAdamW(model, lr=7.5e-4, muon_lr=1e-3,
++                          weight_decay=0.2, betas=(0.9, 0.95),
++                          momentum=0.95, ns_steps=5, compile_ns=args.compile)
++    forward_model = model
++    if args.compile:
++        from train import compile_training_model
++        forward_model = compile_training_model(model, "max-autotune-no-cudagraphs")
++    inputs = torch.randint(cfg.vocab_size, (args.micro_batch, args.seq_len), device="cuda")
++    targets = torch.randint(cfg.vocab_size, (args.micro_batch, args.seq_len), device="cuda")
++    torch.cuda.synchronize()
++    start = time.perf_counter()
++    torch.cuda.reset_peak_memory_stats()
++    print(f"Starting smoke update: B={args.micro_batch} T={args.seq_len} "
++          f"accum={args.grad_accum} compile={args.compile}", flush=True)
++    for _ in range(args.grad_accum):
++        with torch.autocast("cuda", dtype=torch.bfloat16):
++            loss = forward_model(inputs, targets) / args.grad_accum
++        if not torch.isfinite(loss).item():
++            raise RuntimeError("Nonfinite pilot loss")
++        loss.backward()
++    preclip_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 0.2,
++                                                  error_if_nonfinite=True)
++    optimizer.step()
++    optimizer.zero_grad(set_to_none=True)
++    torch.cuda.synchronize()
++    print(json.dumps({
++        "status": "single_optimizer_step_passed",
++        "note": "synthetic-token smoke test; not an evaluation result",
++        "parameters": count,
++        "unique_blocks": len(model.blocks),
++        "executed_blocks": len(model.execution_plan),
++        "pilot_batch": args.micro_batch,
++        "pilot_sequence_length": args.seq_len,
++        "pilot_grad_accum": args.grad_accum,
++        "compiled": args.compile,
++        "pilot_loss": float(loss.detach()),
++        "preclip_global_gradient_norm": float(preclip_norm),
++        "seconds": time.perf_counter() - start,
++        "peak_cuda_allocated_gib": torch.cuda.max_memory_allocated() / 2**30,
++        "peak_cuda_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
++    }, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/pilot_looped.sbatch b/scripts/pilot_looped.sbatch
+new file mode 100644
+index 0000000..42b991c
+--- /dev/null
++++ b/scripts/pilot_looped.sbatch
+@@ -0,0 +1,23 @@
++#!/bin/bash
++#SBATCH --job-name=miniple-loop-pilot
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=00:45:00
++#SBATCH --output=looped-pilot-%j.log
++
++set -euo pipefail
++cd /leonardo_work/IscrC_TBSP/egnald/miniple-looped-review
++export OMP_NUM_THREADS=4
++export TORCHINDUCTOR_COMPILE_THREADS=4
++export PYTHONUNBUFFERED=1
++nvidia-smi
++# First run a modest smoke test. To test exact training microbatch and compilation,
++# change only the next command to use --micro-batch 20 --seq-len 2048
++# --grad-accum 4 --compile, after reviewing memory and GPU allocation.
++.venv/bin/python -u scripts/pilot_looped.py
++.venv/bin/python -u scripts/test_looped_cache.py
+diff --git a/scripts/pilot_looped_realdata.sbatch b/scripts/pilot_looped_realdata.sbatch
+new file mode 100644
+index 0000000..54c899d
+--- /dev/null
++++ b/scripts/pilot_looped_realdata.sbatch
+@@ -0,0 +1,65 @@
++#!/bin/bash
++#SBATCH --job-name=miniple-loop-realdata
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=01:30:00
++#SBATCH --output=looped-realdata-%j.log
++
++set -euo pipefail
++cd /leonardo_work/IscrC_TBSP/egnald/miniple-looped-review
++
++export OMP_NUM_THREADS=4
++export TORCHINDUCTOR_COMPILE_THREADS=4
++export PYTHONUNBUFFERED=1
++
++out_dir="experiments/exp-looped/pilot_realdata_10steps"
++
++if [[ -e "$out_dir" ]]; then
++    echo "Output already exists; refusing overwrite"
++    exit 1
++fi
++
++mkdir -p "$out_dir"
++git rev-parse HEAD > "$out_dir/git_commit.txt"
++nvidia-smi > "$out_dir/gpu_info.txt"
++
++.venv/bin/python -u train.py \
++  --data-dir data/ultrafineweb_3b \
++  --out-dir "$out_dir" \
++  --stage1-tokens 2100000000 \
++  --decay-tokens 900000000 \
++  --mix-start-tokens 1500000000 \
++  --micro-batch 20 \
++  --grad-accum 4 \
++  --seq-len 2048 \
++  --lr 7.5e-4 \
++  --muon-lr 1e-3 \
++  --muon-momentum 0.95 \
++  --muon-ns-steps 5 \
++  --weight-decay 0.2 \
++  --grad-clip 0.2 \
++  --warmup-tokens 10000000 \
++  --loop-start 6 \
++  --loop-end 12 \
++  --loop-repeats 2 \
++  --attn flash \
++  --loss-backend liger \
++  --dtype bf16 \
++  --device cuda \
++  --sampled-softmax pr360 \
++  --full-softmax-at-decay \
++  --compile \
++  --compile-mode max-autotune-no-cudagraphs \
++  --grad-checkpointing \
++  --log-interval 1 \
++  --eval-interval 10 \
++  --eval-sequences 128 \
++  --save-interval 0 \
++  --pilot-steps 10 \
++  --seed 1337 \
++  2>&1 | tee "$out_dir/train.log"
+diff --git a/scripts/pilot_looped_timestep_1000steps.sbatch b/scripts/pilot_looped_timestep_1000steps.sbatch
+new file mode 100644
+index 0000000..3aa8136
+--- /dev/null
++++ b/scripts/pilot_looped_timestep_1000steps.sbatch
+@@ -0,0 +1,69 @@
++#!/bin/bash
++#SBATCH --job-name=miniple-timestep-1k
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=03:00:00
++#SBATCH --output=timestep-1k-%j.log
++
++set -euo pipefail
++cd /leonardo_work/IscrC_TBSP/egnald/miniple-timestep-review
++
++export OMP_NUM_THREADS=4
++export TORCHINDUCTOR_COMPILE_THREADS=4
++export PYTHONUNBUFFERED=1
++
++out_dir="/leonardo_scratch/fast/IscrC_TBSP/egnald/miniple-timestep/pilot_realdata_1000steps"
++
++if [[ -e "$out_dir" ]]; then
++    echo "Output already exists; refusing overwrite"
++    exit 1
++fi
++
++mkdir -p "$out_dir"
++git rev-parse HEAD > "$out_dir/git_commit.txt"
++git diff -- model.py muon.py train.py > "$out_dir/source_patch.diff"
++git status --short > "$out_dir/git_status.txt"
++cp scripts/pilot_looped_timestep_1000steps.sbatch "$out_dir/"
++nvidia-smi > "$out_dir/gpu_info.txt"
++
++.venv/bin/python -u train.py \
++  --data-dir data/ultrafineweb_3b \
++  --out-dir "$out_dir" \
++  --stage1-tokens 2100000000 \
++  --decay-tokens 900000000 \
++  --mix-start-tokens 1500000000 \
++  --micro-batch 20 \
++  --grad-accum 4 \
++  --seq-len 2048 \
++  --lr 7.5e-4 \
++  --muon-lr 1e-3 \
++  --muon-momentum 0.95 \
++  --muon-ns-steps 5 \
++  --weight-decay 0.2 \
++  --grad-clip 0.2 \
++  --warmup-tokens 10000000 \
++  --loop-start 6 \
++  --loop-end 12 \
++  --loop-repeats 2 \
++  --loop-timestep-scaling \
++  --attn flash \
++  --loss-backend liger \
++  --dtype bf16 \
++  --device cuda \
++  --sampled-softmax pr360 \
++  --full-softmax-at-decay \
++  --compile \
++  --compile-mode max-autotune-no-cudagraphs \
++  --grad-checkpointing \
++  --log-interval 10 \
++  --eval-interval 250 \
++  --eval-sequences 128 \
++  --save-interval 0 \
++  --pilot-steps 1000 \
++  --seed 1337 \
++  2>&1 | tee "$out_dir/train.log"
+diff --git a/scripts/pilot_looped_timestep_3000steps.sbatch b/scripts/pilot_looped_timestep_3000steps.sbatch
+new file mode 100644
+index 0000000..4dfc8f3
+--- /dev/null
++++ b/scripts/pilot_looped_timestep_3000steps.sbatch
+@@ -0,0 +1,72 @@
++#!/bin/bash
++#SBATCH --job-name=miniple-timestep-3k
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=03:00:00
++#SBATCH --output=timestep-3k-%j.log
++
++set -euo pipefail
++cd /leonardo_work/IscrC_TBSP/egnald/miniple-timestep-review
++
++export OMP_NUM_THREADS=4
++export TORCHINDUCTOR_COMPILE_THREADS=4
++export PYTHONUNBUFFERED=1
++
++out_dir="/leonardo_scratch/fast/IscrC_TBSP/egnald/miniple-timestep/pilot_realdata_3000steps"
++resume_ckpt="/leonardo_scratch/fast/IscrC_TBSP/egnald/miniple-timestep/pilot_realdata_1000steps/pilot_last.pt"
++[[ -f "$resume_ckpt" ]] || { echo "Missing resume checkpoint"; exit 1; }
++
++if [[ -e "$out_dir" ]]; then
++    echo "Output already exists; refusing overwrite"
++    exit 1
++fi
++
++mkdir -p "$out_dir"
++git rev-parse HEAD > "$out_dir/git_commit.txt"
++git diff -- model.py muon.py train.py > "$out_dir/source_patch.diff"
++git status --short > "$out_dir/git_status.txt"
++cp scripts/pilot_looped_timestep_3000steps.sbatch "$out_dir/"
++nvidia-smi > "$out_dir/gpu_info.txt"
++
++.venv/bin/python -u train.py \
++  --data-dir data/ultrafineweb_3b \
++  --out-dir "$out_dir" \
++  --stage1-tokens 2100000000 \
++  --decay-tokens 900000000 \
++  --mix-start-tokens 1500000000 \
++  --micro-batch 20 \
++  --grad-accum 4 \
++  --seq-len 2048 \
++  --lr 7.5e-4 \
++  --muon-lr 1e-3 \
++  --muon-momentum 0.95 \
++  --muon-ns-steps 5 \
++  --weight-decay 0.2 \
++  --grad-clip 0.2 \
++  --warmup-tokens 10000000 \
++  --loop-start 6 \
++  --loop-end 12 \
++  --loop-repeats 2 \
++  --loop-timestep-scaling \
++  --attn flash \
++  --loss-backend liger \
++  --dtype bf16 \
++  --device cuda \
++  --sampled-softmax pr360 \
++  --full-softmax-at-decay \
++  --compile \
++  --compile-mode max-autotune-no-cudagraphs \
++  --grad-checkpointing \
++  --log-interval 10 \
++  --eval-interval 250 \
++  --eval-sequences 128 \
++  --save-interval 0 \
++  --resume "$resume_ckpt" \
++  --pilot-steps 3000 \
++  --seed 1337 \
++  2>&1 | tee "$out_dir/train.log"
+diff --git a/scripts/pilot_looped_timestep_realdata.sbatch b/scripts/pilot_looped_timestep_realdata.sbatch
+new file mode 100644
+index 0000000..f4393b9
+--- /dev/null
++++ b/scripts/pilot_looped_timestep_realdata.sbatch
+@@ -0,0 +1,69 @@
++#!/bin/bash
++#SBATCH --job-name=miniple-timestep-realdata
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=02:00:00
++#SBATCH --output=timestep-realdata-%j.log
++
++set -euo pipefail
++cd /leonardo_work/IscrC_TBSP/egnald/miniple-timestep-review
++
++export OMP_NUM_THREADS=4
++export TORCHINDUCTOR_COMPILE_THREADS=4
++export PYTHONUNBUFFERED=1
++
++out_dir="/leonardo_scratch/fast/IscrC_TBSP/egnald/miniple-timestep/pilot_realdata_10steps"
++
++if [[ -e "$out_dir" ]]; then
++    echo "Output already exists; refusing overwrite"
++    exit 1
++fi
++
++mkdir -p "$out_dir"
++git rev-parse HEAD > "$out_dir/git_commit.txt"
++git diff -- model.py muon.py train.py > "$out_dir/source_patch.diff"
++git status --short > "$out_dir/git_status.txt"
++cp scripts/pilot_looped_timestep_realdata.sbatch "$out_dir/"
++nvidia-smi > "$out_dir/gpu_info.txt"
++
++.venv/bin/python -u train.py \
++  --data-dir data/ultrafineweb_3b \
++  --out-dir "$out_dir" \
++  --stage1-tokens 2100000000 \
++  --decay-tokens 900000000 \
++  --mix-start-tokens 1500000000 \
++  --micro-batch 20 \
++  --grad-accum 4 \
++  --seq-len 2048 \
++  --lr 7.5e-4 \
++  --muon-lr 1e-3 \
++  --muon-momentum 0.95 \
++  --muon-ns-steps 5 \
++  --weight-decay 0.2 \
++  --grad-clip 0.2 \
++  --warmup-tokens 10000000 \
++  --loop-start 6 \
++  --loop-end 12 \
++  --loop-repeats 2 \
++  --loop-timestep-scaling \
++  --attn flash \
++  --loss-backend liger \
++  --dtype bf16 \
++  --device cuda \
++  --sampled-softmax pr360 \
++  --full-softmax-at-decay \
++  --compile \
++  --compile-mode max-autotune-no-cudagraphs \
++  --grad-checkpointing \
++  --log-interval 1 \
++  --eval-interval 10 \
++  --eval-sequences 128 \
++  --save-interval 0 \
++  --pilot-steps 10 \
++  --seed 1337 \
++  2>&1 | tee "$out_dir/train.log"
+diff --git a/scripts/test_looped_cache.py b/scripts/test_looped_cache.py
+new file mode 100644
+index 0000000..d3fa711
+--- /dev/null
++++ b/scripts/test_looped_cache.py
+@@ -0,0 +1,54 @@
++"""GPU test: looped model full-prefix vs token-by-token cached logits.
++
++Uses random initialized weights and synthetic tokens; not an evaluation result.
++This catches invalid loop-cache slot mapping before running expensive training.
++"""
++from __future__ import annotations
++
++import json
++from pathlib import Path
++import sys
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import torch
++from model import MiniPLE, MiniPLEConfig
++
++
++def main():
++    if not torch.cuda.is_available():
++        raise SystemExit("CUDA required: cached path uses FlashAttention")
++    torch.manual_seed(1337)
++    cfg = MiniPLEConfig(loop_start=6, loop_end=12, loop_repeats=2,
++                        attn_backend="flash", loss_backend="liger")
++    model = MiniPLE(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
++    ids = torch.randint(cfg.vocab_size, (1, 8), device="cuda", dtype=torch.long)
++    shape = (1, cfg.max_seq_len, cfg.n_kv_heads, cfg.head_dim)
++    caches = [(torch.empty(shape, device="cuda", dtype=torch.bfloat16),
++               torch.empty(shape, device="cuda", dtype=torch.bfloat16))
++              for _ in model.execution_plan]
++    lengths = torch.zeros(1, device="cuda", dtype=torch.int32)
++    assert len(caches) == 24
++    errors = []
++    with torch.inference_mode():
++        # Full forward uses the same FP16/BF16 weights but no KV cache.
++        full = model(ids, return_logits=True)["logits"].float()
++        for position in range(ids.shape[1]):
++            cached = model.forward_cached(ids[:, position:position + 1], caches, lengths).float()
++            ref = full[:, position, :]
++            errors.append((cached - ref).abs().max().item())
++    maximum_error = max(errors)
++    result = {
++        "executions": len(model.execution_plan),
++        "positions": int(ids.shape[1]),
++        "max_abs_logit_differences_by_position": errors,
++        "max_abs_difference": maximum_error,
++        "note": "compare exact prefix behavior; BF16 kernels can differ numerically",
++    }
++    print(json.dumps(result, indent=2))
++    # Most BF16 kernels are quite close; if this trips, investigate before training.
++    if maximum_error > 0.25:
++        raise RuntimeError("Cached vs full logits disagree by more than 0.25; investigate")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/train_looped.sbatch b/scripts/train_looped.sbatch
+new file mode 100644
+index 0000000..cb3913d
+--- /dev/null
++++ b/scripts/train_looped.sbatch
+@@ -0,0 +1,68 @@
++#!/bin/bash
++#SBATCH --job-name=miniple-looped
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=08:00:00
++#SBATCH --output=looped-train-%j.log
++
++# PREPARED ONLY, DO NOT SUBMIT before reviewing test results, hardware policy,
++# identical combined_10m control, and 3B-token GPU allocation.
++set -euo pipefail
++cd /leonardo_work/IscrC_TBSP/egnald/miniple-looped-review
++export OMP_NUM_THREADS=4
++export TORCHINDUCTOR_COMPILE_THREADS=4
++export PYTHONUNBUFFERED=1
++
++out_dir="experiments/exp-looped/middle_stack_2x_10m"
++if [[ -e "$out_dir" ]]; then
++  echo "Output directory already exists; refusing to overwrite: $out_dir" >&2
++  exit 1
++fi
++mkdir -p "$out_dir"
++exec 9>"$out_dir/job.lock"
++flock -n 9 || exit 1
++
++git rev-parse HEAD > "$out_dir/git_commit.txt"
++git status --porcelain --untracked-files=no > "$out_dir/git_status.txt"
++nvidia-smi > "$out_dir/gpu_info.txt"
++.venv/bin/python -m pip freeze > "$out_dir/environment.txt"
++
++.venv/bin/python -u train.py \
++  --data-dir data/ultrafineweb_3b \
++  --out-dir "$out_dir" \
++  --stage1-tokens 2100000000 \
++  --decay-tokens 900000000 \
++  --mix-start-tokens 1500000000 \
++  --micro-batch 20 \
++  --grad-accum 4 \
++  --seq-len 2048 \
++  --lr 7.5e-4 \
++  --muon-lr 1e-3 \
++  --muon-momentum 0.95 \
++  --muon-ns-steps 5 \
++  --weight-decay 0.2 \
++  --grad-clip 0.2 \
++  --warmup-tokens 10000000 \
++  --loop-start 6 \
++  --loop-end 12 \
++  --loop-repeats 2 \
++  --attn flash \
++  --loss-backend liger \
++  --dtype bf16 \
++  --device cuda \
++  --sampled-softmax pr360 \
++  --full-softmax-at-decay \
++  --compile \
++  --grad-checkpointing \
++  --compile-mode max-autotune-no-cudagraphs \
++  --log-interval 10 \
++  --eval-interval 250 \
++  --eval-sequences 128 \
++  --save-interval 1000 \
++  --seed 1337 \
++  2>&1 | tee "$out_dir/train.log"
+diff --git a/test_loop_timestep_scaling.py b/test_loop_timestep_scaling.py
+new file mode 100644
+index 0000000..142e1e0
+--- /dev/null
++++ b/test_loop_timestep_scaling.py
+@@ -0,0 +1,95 @@
++#!/usr/bin/env python3
++"""CPU correctness tests for MiniPLE middle-stack timestep scaling.
++
++Run from the new timestep worktree with its linked Python virtualenv.
++"""
++from dataclasses import replace
++
++import torch
++
++from model import MiniPLE, MiniPLEConfig
++from muon import MuonAdamW
++
++
++def main():
++    torch.set_num_threads(2)
++    cfg = MiniPLEConfig(
++        vocab_size=128,
++        max_seq_len=16,
++        n_layers=4,
++        d_model=64,
++        d_ff=128,
++        n_heads=2,
++        n_kv_heads=1,
++        head_dim=16,
++        ple_dim=8,
++        local_window=4,
++        attention_pattern='GLLG',
++        loop_start=1,
++        loop_end=3,
++        loop_repeats=2,
++        attn_backend='sdpa',
++        loss_backend='chunked',
++    )
++
++    torch.manual_seed(1337)
++    baseline = MiniPLE(cfg)
++    initial_rng = torch.get_rng_state().clone()
++    torch.manual_seed(1337)
++    conditioned = MiniPLE(replace(cfg, loop_timestep_scaling=True))
++    conditioned_rng = torch.get_rng_state().clone()
++
++    assert torch.equal(initial_rng, conditioned_rng), 'Conditioned init changed base RNG'
++    expected_added = 2 * 2 * cfg.d_model
++    assert conditioned.num_parameters() - baseline.num_parameters() == expected_added
++    assert conditioned.loop_mlp_scales.shape == (2, 2, 64)
++    assert torch.equal(conditioned.loop_mlp_scales, torch.ones_like(conditioned.loop_mlp_scales))
++    assert len(conditioned.execution_plan) == len(baseline.execution_plan) == 6
++    assert all(
++        torch.equal(v, conditioned.state_dict()[k])
++        for k, v in baseline.state_dict().items()
++    ), 'Shared weights changed with scaling enabled'
++
++    tokens = torch.arange(16, dtype=torch.long).reshape(1, 16) % cfg.vocab_size
++    baseline.eval()
++    conditioned.eval()
++    with torch.no_grad():
++        original = baseline._decoder(tokens)
++        changed = conditioned._decoder(tokens)
++    torch.testing.assert_close(original, changed, rtol=0, atol=0)
++
++    # Existing zero-initialized MLP output projection is an identity path at step 0.
++    # Set matched nonzero MLP output weights to test the scale gradients.
++    with torch.no_grad():
++        for i, (a, b) in enumerate(zip(baseline.blocks, conditioned.blocks)):
++            torch.manual_seed(2000 + i)
++            a.mlp.fc2.weight.normal_(std=0.01)
++            b.mlp.fc2.weight.copy_(a.mlp.fc2.weight)
++
++    # Check that both visits get gradients through activation checkpointing.
++    conditioned.cfg.gradient_checkpointing = True
++    conditioned.train()
++    conditioned.zero_grad(set_to_none=True)
++    loss = conditioned._decoder(tokens).square().mean()
++    loss.backward()
++    grad = conditioned.loop_mlp_scales.grad
++    assert grad is not None and torch.isfinite(grad).all()
++    totals = [float(grad[i].abs().sum()) for i in range(2)]
++    assert all(x > 0 for x in totals), f'Missing iteration gradient: {totals}'
++
++    opt = MuonAdamW(
++        conditioned, lr=7.5e-4, muon_lr=1e-3, weight_decay=0.2,
++        betas=(0.9, 0.95), momentum=0.95, ns_steps=5, compile_ns=False,
++    )
++    scale_id = id(conditioned.loop_mlp_scales)
++    adamw_ids = {id(p) for p in opt.param_groups[1]['params']}
++    muon_ids = {id(p) for p in opt.param_groups[0]['params']}
++    assert scale_id in adamw_ids and scale_id not in muon_ids
++
++    print('PASS: unchanged shared weights, exact initial outputs and RNG,', flush=True)
++    print(f'      {expected_added} extra tiny-model params, iteration gradients {totals},', flush=True)
++    print('      timestep scale optimized by AdamW; checkpointed backward works.')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/test_looped_architecture.py b/tests/test_looped_architecture.py
+new file mode 100644
+index 0000000..4240532
+--- /dev/null
++++ b/tests/test_looped_architecture.py
+@@ -0,0 +1,118 @@
++"""CPU correctness tests for the MiniPLE middle-stack looping experiment.
++
++Copy this file into your repository's tests/ directory AFTER applying the patch.
++Run: .venv/bin/python -m unittest tests/test_looped_architecture.py -v
++"""
++from __future__ import annotations
++
++from dataclasses import asdict
++import math
++import unittest
++
++import torch
++
++from model import MiniPLE, MiniPLEConfig
++
++
++def tiny_cfg(repeats: int = 2) -> MiniPLEConfig:
++    return MiniPLEConfig(
++        vocab_size=128, max_seq_len=12, n_layers=6,
++        d_model=32, d_ff=64, n_heads=2, n_kv_heads=1, head_dim=8,
++        local_window=4, attention_pattern="GLLGLG", ple_dim=8,
++        attn_backend="sdpa", loss_backend="chunked", ce_chunk_size=32,
++        loop_start=2, loop_end=4, loop_repeats=repeats,
++    )
++
++
++class LoopedArchitectureTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        torch.set_num_threads(2)
++
++    def test_execution_order_is_middle_stack_not_layerwise(self):
++        model = MiniPLE(tiny_cfg(2))
++        self.assertEqual(model.execution_plan, (0, 1, 2, 3, 2, 3, 4, 5))
++        self.assertEqual(MiniPLE(tiny_cfg(1)).execution_plan, tuple(range(6)))
++
++    def test_parameter_count_and_state_dict_are_unchanged(self):
++        direct = MiniPLE(tiny_cfg(1))
++        looped = MiniPLE(tiny_cfg(2))
++        self.assertEqual(direct.num_parameters(), looped.num_parameters())
++        self.assertEqual(list(direct.state_dict()), list(looped.state_dict()))
++        looped.load_state_dict(direct.state_dict(), strict=True)
++        self.assertEqual(len(looped.blocks), 6)
++        self.assertEqual(len(looped.execution_plan), 8)
++
++    def test_decoder_equals_explicit_unroll(self):
++        torch.manual_seed(12)
++        model = MiniPLE(tiny_cfg(2)).eval()
++        input_ids = torch.randint(0, model.cfg.vocab_size, (2, 7))
++        with torch.no_grad():
++            embedded = model._cast_embedding_activation(model.token_embedding(input_ids))
++            x = embedded * math.sqrt(model.cfg.d_model)
++            ples = model._build_ple(input_ids, embedded).unbind(dim=2)
++            mask = model.local_mask[:7, :7]
++            for block_id in (0, 1, 2, 3, 2, 3, 4, 5):
++                x = model.blocks[block_id](x, ples[block_id], mask)
++            expected = model.final_norm(x).to(x.dtype)
++            actual = model._decoder(input_ids)
++        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
++
++    def test_repeated_blocks_share_parameters_and_receive_gradients(self):
++        torch.manual_seed(13)
++        model = MiniPLE(tiny_cfg(2)).train()
++        input_ids = torch.randint(0, model.cfg.vocab_size, (2, 6))
++        target_ids = torch.randint(0, model.cfg.vocab_size, (2, 6))
++        seen = []
++        handle = model.blocks[2].register_forward_hook(lambda *_: seen.append(1))
++        try:
++            loss = model(input_ids, target_ids)
++        finally:
++            handle.remove()
++        self.assertEqual(len(seen), 2)
++        self.assertTrue(torch.isfinite(loss).item())
++        loss.backward()
++        weight = model.blocks[2].ple.out_proj.weight
++        self.assertIsNotNone(weight.grad)
++        self.assertTrue(torch.isfinite(weight.grad).all().item())
++        self.assertGreater(weight.grad.abs().sum().item(), 0.0)
++
++    def test_future_tokens_do_not_change_prefix_logits(self):
++        torch.manual_seed(14)
++        model = MiniPLE(tiny_cfg(2)).eval()
++        tokens = torch.randint(0, model.cfg.vocab_size, (1, 7))
++        altered = tokens.clone()
++        altered[:, 5:] = (altered[:, 5:] + 1) % model.cfg.vocab_size
++        with torch.no_grad():
++            logits = model(tokens, return_logits=True)["logits"]
++            logits_changed = model(altered, return_logits=True)["logits"]
++        torch.testing.assert_close(logits[:, :5], logits_changed[:, :5], rtol=0, atol=1e-5)
++
++    def test_cache_slots_require_distinct_executions(self):
++        model = MiniPLE(tiny_cfg(2)).eval()
++        tokens = torch.randint(0, model.cfg.vocab_size, (1, 3))
++        with self.assertRaisesRegex(ValueError, "KV cache count"):
++            model._decoder(tokens, kv_cache=[None] * 6,
++                           cache_lengths=torch.zeros(1, dtype=torch.int32))
++
++    def test_config_round_trip_and_old_checkpoint_fallback(self):
++        config = tiny_cfg(2)
++        loaded = MiniPLEConfig.from_checkpoint(asdict(config))
++        self.assertEqual((loaded.loop_start, loaded.loop_end, loaded.loop_repeats), (2, 4, 2))
++        old = asdict(MiniPLEConfig())
++        for field in ("loop_start", "loop_end", "loop_repeats"):
++            old.pop(field)
++        restored = MiniPLEConfig.from_checkpoint(old)
++        self.assertEqual(restored.loop_repeats, 1)
++
++    def test_invalid_loop_interval_rejected(self):
++        for start, end, repeats in ((0, 7, 2), (4, 4, 2), (-1, 3, 2), (1, 4, 0)):
++            with self.subTest(start=start, end=end, repeats=repeats):
++                with self.assertRaises(ValueError):
++                    tiny = tiny_cfg(repeats)
++                    tiny.loop_start, tiny.loop_end = start, end
++                    tiny.validate()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/train.py b/train.py
+index 05c24f6..c4257c8 100644
+--- a/train.py
++++ b/train.py
+@@ -176,7 +176,15 @@ def parse_args():
+     p.add_argument("--beta1", type=float, default=0.9)
+     p.add_argument("--beta2", type=float, default=0.95)
+     p.add_argument("--grad-clip", type=float, default=1.0)
+-
++    p.add_argument("--loop-start", type=int, default=6,
++                   help="0-based inclusive start of the repeated stack")
++    p.add_argument("--loop-end", type=int, default=12,
++                   help="0-based exclusive end of the repeated stack")
++    p.add_argument("--loop-repeats", type=int, default=1,
++                   help="total traversals of the middle stack; 1 = no loop")
++
++    p.add_argument("--loop-timestep-scaling", action="store_true",
++                   help="learn per-iteration MLP residual scales in repeated blocks")
+     p.add_argument("--eval-interval", type=int, default=250)
+     p.add_argument(
+         "--eval-sequences",
+@@ -221,6 +229,8 @@ def parse_args():
+ 
+     p.add_argument("--seed", type=int, default=1337)
+     p.add_argument("--resume", type=Path, default=None)
++    p.add_argument("--pilot-steps", type=int, default=0,
++                   help="Engineering pilot only: stop after N updates; 0 = full training")
+     return p.parse_args()
+ 
+ 
+@@ -478,6 +488,8 @@ def main():
+                  "log_interval", "ce_chunk_size"):
+         if getattr(args, name) <= 0:
+             raise ValueError(f"--{name.replace('_', '-')} must be positive")
++    if args.pilot_steps < 0:
++        raise ValueError("--pilot-steps must be nonnegative")
+     args.out_dir.mkdir(parents=True, exist_ok=True)
+ 
+     random.seed(args.seed)
+@@ -512,8 +524,16 @@ def main():
+         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
+         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
+             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
++        if (cfg.loop_start, cfg.loop_end, cfg.loop_repeats) != (
++                args.loop_start, args.loop_end, args.loop_repeats):
++            raise ValueError("Resume looping configuration mismatch")
++        if cfg.loop_timestep_scaling != args.loop_timestep_scaling:
++            raise ValueError("Resume timestep-scaling configuration mismatch")
+     else:
+-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
++        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len,
++                            loop_start=args.loop_start, loop_end=args.loop_end,
++                            loop_repeats=args.loop_repeats,
++                            loop_timestep_scaling=args.loop_timestep_scaling)
+     cfg.attn_backend = args.attn
+     cfg.loss_backend = args.loss_backend
+     cfg.gradient_checkpointing = args.grad_checkpointing
+@@ -526,6 +546,9 @@ def main():
+     )
+     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
+     print(f"attention layout: {cfg.attention_pattern}")
++    print(f"execution plan: {len(raw_model.execution_plan)} block calls "
++          f"on {cfg.n_layers} unique blocks; middle [{cfg.loop_start}, {cfg.loop_end}) "
++          f"repeated {cfg.loop_repeats} time(s)")
+     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
+     print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")
+ 
+@@ -777,7 +800,11 @@ def main():
+                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+                 model_config=asdict(cfg), schedule=schedule)
+ 
+-    for step in range(start_step, total_steps):
++    stop_step = (
++        min(total_steps, start_step + args.pilot_steps)
++        if args.pilot_steps else total_steps
++    )
++    for step in range(start_step, stop_step):
+         lr_stage = "stable" if step < stage1_steps else "decay"
+         if step < mix_start_steps:
+             data_stage = "L2"
+@@ -930,6 +957,25 @@ def main():
+             )
+             save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+ 
++    if args.pilot_steps:
++        states = all_loader_states(
++            stage1_loader, decay_l3_loader, decay_l2_loader,
++            val_loader, sampled_builder
++        )
++        pilot_path = args.out_dir / "pilot_last.pt"
++        save_checkpoint(
++            pilot_path, raw_model, optimizer, stop_step - 1,
++            states, args, schedule, scaler
++        )
++        log_metrics(
++            args.out_dir, "pilot_complete",
++            step=stop_step,
++            tokens=stop_step * tokens_per_step,
++            checkpoint=str(pilot_path)
++        )
++        print(f"PILOT COMPLETE: {stop_step} updates; saved {pilot_path}")
++        return
++
+     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
+     final_path = args.out_dir / "final_l3_mix.pt"
+     save_checkpoint(final_path, raw_model, optimizer, total_steps - 1, states, args, schedule, scaler)

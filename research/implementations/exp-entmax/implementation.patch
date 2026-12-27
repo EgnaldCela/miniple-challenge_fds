@@ -1,0 +1,1628 @@
+diff --git a/adasplash_attn.py b/adasplash_attn.py
+new file mode 100644
+index 0000000..3b3e63f
+--- /dev/null
++++ b/adasplash_attn.py
+@@ -0,0 +1,712 @@
++"""Alpha-entmax (AdaSplash) causal attention for MiniPLE.
++
++This is a compact, self-contained adaptation of the dense (block-mask-free)
++AdaSplash forward/backward algorithms from
++
++    Nuno Goncalves, Marcos Treviso, Andre F. T. Martins.
++    "AdaSplash: Adaptive Sparse Flash Attention." ICML 2025.
++    arXiv:2502.12082v2, https://github.com/deep-spin/adasplash
++
++The implementation adds the pieces MiniPLE needs and the reference kernels do
++not provide out of the box:
++
++* grouped-query attention (Hq query heads share Hkv key/value heads),
++* a causal mask and an optional sliding-window mask, applied inside the
++  threshold (tau) root-finding loop as well as in the output pass,
++* a pure-PyTorch reference used on CPU and by the correctness tests.
++
++The Triton path is used only for CUDA FP16/BF16 inputs. The reference path is
++chunked over queries so that CPU evaluation does not materialize the whole
++[B, H, T, T] score matrix at once.
++
++Math notes
++----------
++For alpha > 1, alpha-entmax maps scores s to
++
++    p = [(alpha - 1) * s - tau]_+ ** (1 / (alpha - 1)),
++
++where tau is chosen so that sum(p) = 1. Writing z = (alpha - 1) * s and
++u = p ** (2 - alpha), the Jacobian with respect to s is
++
++    dp/ds = diag(u) - u u^T / ||u||_1.
++
++The backward kernels compute dS = u * (dP - delta) with
++delta_i = sum_j u_ij dP_ij / sum_j u_ij, then multiply by the attention
++score scale when forming dQ and dK. No softmax normalizer or sink parameter
++is involved.
++"""
++from __future__ import annotations
++
++import math
++
++import torch
++import torch.nn.functional as F
++
++try:  # Triton ships with the Linux CUDA PyTorch wheel; CPU-only installs lack it.
++    import triton
++    import triton.language as tl
++
++    TRITON_AVAILABLE = True
++except ImportError:  # pragma: no cover - exercised on CPU-only development machines
++    triton = None
++    tl = None
++    TRITON_AVAILABLE = False
++
++
++def _check_entmax_args(alpha: float, n_iter: int) -> None:
++    if not math.isfinite(alpha) or not (1.0 < alpha <= 2.0):
++        raise ValueError(f"alpha must be finite and in (1.0, 2.0], got {alpha}")
++    if n_iter < 1:
++        raise ValueError(f"n_iter must be >= 1, got {n_iter}")
++    # The hybrid Halley update is well behaved for alpha <= 1.5. Above that,
++    # the second derivative grows quickly near zero and three iterations leave
++    # a visible threshold error; five iterations recover float32 accuracy in
++    # our tests. (AdaSplash-2 likewise recommends switching away from Halley
++    # for alpha > 1.5.)
++    if alpha > 1.5 and n_iter < 5:
++        raise ValueError(
++            f"alpha={alpha} requires n_iter >= 5 with the Halley solver; got {n_iter}"
++        )
++
++
++def reference_entmax_attention(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    alpha: float = 1.5,
++    n_iter: int = 5,
++    window_left: int = -1,
++    dropout_p: float = 0.0,
++    query_chunk_size: int = 128,
++) -> torch.Tensor:
++    """Exact-enough alpha-entmax attention in PyTorch.
++
++    Inputs use the FlashAttention layout q [B, T, Hq, D], k/v [B, T, Hkv, D].
++    The function is differentiable and is used as the CPU fallback and as the
++    reference oracle for the Triton kernels. ``query_chunk_size <= 0`` disables
++    chunking (useful for small exact comparisons).
++    """
++    _check_entmax_args(alpha, n_iter)
++    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
++        raise ValueError("q, k, v must be [B, T, H, D] tensors")
++    if q.shape[:2] != k.shape[:2] or q.shape[:2] != v.shape[:2]:
++        raise ValueError("q, k, v must share batch and sequence dimensions")
++    if q.shape[3] != k.shape[3] or q.shape[3] != v.shape[3]:
++        raise ValueError("q, k, v must share head_dim")
++    if q.shape[2] % k.shape[2] != 0:
++        raise ValueError("query heads must be divisible by KV heads")
++
++    b, t, hq, d = q.shape
++    hkv = k.shape[2]
++    kv_repeat = hq // hkv
++    work_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
++
++    qf = q.to(work_dtype).transpose(1, 2)  # [B, Hq, T, D]
++    kf = k.to(work_dtype).transpose(1, 2).repeat_interleave(kv_repeat, dim=1)
++    vf = v.to(work_dtype).transpose(1, 2).repeat_interleave(kv_repeat, dim=1)
++
++    scale = d ** -0.5
++    r = 1.0 / (alpha - 1.0)
++    chunk = t if query_chunk_size is None or query_chunk_size <= 0 else min(
++        int(query_chunk_size), t
++    )
++    outputs = []
++
++    for start in range(0, t, chunk):
++        end = min(start + chunk, t)
++        q_chunk = qf[:, :, start:end]  # [B, Hq, Q, D]
++        scores = torch.matmul(q_chunk, kf.transpose(-2, -1)) * scale
++
++        positions_q = torch.arange(start, end, device=q.device)[:, None]
++        positions_k = torch.arange(t, device=q.device)[None, :]
++        valid = positions_k <= positions_q
++        if window_left >= 0:
++            valid = valid & ((positions_q - positions_k) <= window_left)
++
++        # Mask before the threshold search: future/out-of-window keys must not
++        # influence tau. Invalid entries are replaced by -inf for the maximum
++        # and excluded explicitly from every f/f'/f'' accumulation.
++        s_scaled = (alpha - 1.0) * scores
++        s_scaled = s_scaled.masked_fill(~valid[None, None, :, :], float("-inf"))
++
++        n_valid = valid.sum(dim=-1).to(work_dtype).clamp_min(1.0)[None, None, :]
++        s_max = s_scaled.max(dim=-1).values  # [B, Hq, Q]
++        tau_lo = s_max - 1.0
++        tau_hi = s_max - torch.pow(n_valid, 1.0 - alpha)
++        tau = 0.5 * (tau_lo + tau_hi)
++
++        for _ in range(n_iter):
++            diff = torch.where(
++                valid[None, None, :, :],
++                s_scaled - tau.unsqueeze(-1),
++                torch.full((), -1.0, device=q.device, dtype=work_dtype),
++            )
++            pos = diff > 0.0
++            d_pos = torch.clamp(diff, min=0.0)
++            p = torch.where(pos, torch.pow(d_pos, r), torch.zeros_like(d_pos))
++            f = p.sum(dim=-1) - 1.0
++
++            tau_lo = torch.where(f < 0.0, tau_lo, tau)
++            tau_hi = torch.where(f < 0.0, tau, tau_hi)
++
++            # Clamp away from zero before the derivative powers: for
++            # alpha > 1.5 the exponent r-2 is negative.
++            safe_pos = torch.clamp(d_pos, min=1e-30)
++            dp = torch.where(pos, torch.pow(safe_pos, r - 1.0), torch.zeros_like(d_pos))
++            d2p = torch.where(pos, torch.pow(safe_pos, r - 2.0), torch.zeros_like(d_pos))
++            df = -r * dp.sum(dim=-1)
++            d2f = r * (r - 1.0) * d2p.sum(dim=-1)
++
++            denom = 2.0 * df * df - f * d2f
++            denom = torch.where(
++                denom.abs() < 1e-12,
++                torch.full((), 1e-12, device=q.device, dtype=work_dtype),
++                denom,
++            )
++            tau_h = tau - (2.0 * f * df) / denom
++            in_bounds = (tau_h >= tau_lo) & (tau_h <= tau_hi)
++            tau = torch.where(in_bounds, tau_h, 0.5 * (tau_lo + tau_hi))
++
++        final_diff = torch.where(
++            valid[None, None, :, :],
++            s_scaled - tau.unsqueeze(-1),
++            torch.zeros((), device=q.device, dtype=work_dtype),
++        )
++        probs = torch.pow(torch.clamp(final_diff, min=0.0), r)
++        if dropout_p > 0.0:
++            probs = F.dropout(probs, p=dropout_p, training=True)
++        outputs.append(torch.matmul(probs, vf))
++
++    out = torch.cat(outputs, dim=2).transpose(1, 2).contiguous()
++    return out.to(q.dtype)
++
++
++if TRITON_AVAILABLE:
++
++    @triton.jit
++    def _adasplash_fwd_kernel(
++        Q_ptr, K_ptr, V_ptr, Out_ptr, Tau_ptr,
++        stride_qb, stride_qt, stride_qh, stride_qd,
++        stride_kb, stride_kt, stride_kh, stride_kd,
++        stride_vb, stride_vt, stride_vh, stride_vd,
++        stride_ob, stride_ot, stride_oh, stride_od,
++        stride_tb, stride_th, stride_tt,
++        T, scale, alpha, r_exp,
++        WINDOW_LEFT: tl.constexpr,
++        KV_REPEAT: tl.constexpr,
++        N_ITER: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_N: tl.constexpr,
++        BLOCK_D: tl.constexpr,
++    ):
++        pid_m = tl.program_id(0)
++        off_b = tl.program_id(1)
++        off_hq = tl.program_id(2)
++        off_hkv = off_hq // KV_REPEAT
++
++        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++        offs_d = tl.arange(0, BLOCK_D)
++        mask_m = offs_m < T
++
++        q_ptrs = (Q_ptr + off_b * stride_qb + offs_m[:, None] * stride_qt
++                  + off_hq * stride_qh + offs_d[None, :] * stride_qd)
++        q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
++
++        min_q = pid_m * BLOCK_M
++        max_q = tl.minimum((pid_m + 1) * BLOCK_M, T)
++        if WINDOW_LEFT >= 0:
++            start_n = (tl.maximum(min_q - WINDOW_LEFT, 0) // BLOCK_N) * BLOCK_N
++        else:
++            start_n = 0
++        end_n = tl.cdiv(max_q, BLOCK_N) * BLOCK_N
++
++        alpha_m1 = alpha - 1.0
++
++        # Pass 1: row-wise maximum of the scaled, valid scores.
++        s_max = tl.full([BLOCK_M], -1e30, dtype=tl.float32)
++        for start_j in range(start_n, end_n, BLOCK_N):
++            offs_n = start_j + tl.arange(0, BLOCK_N)
++            mask_n = offs_n < T
++            k_ptrs = (K_ptr + off_b * stride_kb + offs_n[None, :] * stride_kt
++                      + off_hkv * stride_kh + offs_d[:, None] * stride_kd)
++            k_t = tl.load(k_ptrs, mask=mask_n[None, :], other=0.0)
++
++            qk = tl.dot(q, k_t).to(tl.float32) * (scale * alpha_m1)
++            valid = (offs_n[None, :] <= offs_m[:, None]) & mask_n[None, :] & mask_m[:, None]
++            if WINDOW_LEFT >= 0:
++                valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW_LEFT)
++            qk = tl.where(valid, qk, -1e30)
++            s_max = tl.maximum(s_max, tl.max(qk, axis=1))
++
++        if WINDOW_LEFT >= 0:
++            n_valid = tl.minimum(offs_m + 1, WINDOW_LEFT + 1)
++        else:
++            n_valid = offs_m + 1
++        n_valid = tl.maximum(n_valid.to(tl.float32), 1.0)
++
++        tau_lo = s_max - 1.0
++        tau_hi = s_max - tl.exp((1.0 - alpha) * tl.log(n_valid))
++        tau = 0.5 * (tau_lo + tau_hi)
++
++        # Passes 2..(N_ITER+1): hybrid Halley-bisection refinement of tau.
++        for _ in range(N_ITER):
++            f_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
++            df_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
++            d2f_acc = tl.zeros([BLOCK_M], dtype=tl.float32)
++
++            for start_j in range(start_n, end_n, BLOCK_N):
++                offs_n = start_j + tl.arange(0, BLOCK_N)
++                mask_n = offs_n < T
++                k_ptrs = (K_ptr + off_b * stride_kb + offs_n[None, :] * stride_kt
++                          + off_hkv * stride_kh + offs_d[:, None] * stride_kd)
++                k_t = tl.load(k_ptrs, mask=mask_n[None, :], other=0.0)
++
++                qk = tl.dot(q, k_t).to(tl.float32) * (scale * alpha_m1)
++                valid = ((offs_n[None, :] <= offs_m[:, None])
++                         & mask_n[None, :] & mask_m[:, None])
++                if WINDOW_LEFT >= 0:
++                    valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW_LEFT)
++
++                diff = qk - tau[:, None]
++                pos = valid & (diff > 0.0)
++                d_pos = tl.where(pos, diff, 0.0)
++                safe = tl.maximum(d_pos, 1e-20)
++
++                p = tl.where(pos, tl.exp(r_exp * tl.log(safe)), 0.0)
++                dp = tl.where(pos, tl.exp((r_exp - 1.0) * tl.log(safe)), 0.0)
++                d2p = tl.where(pos, tl.exp((r_exp - 2.0) * tl.log(safe)), 0.0)
++
++                f_acc += tl.sum(p, axis=1)
++                df_acc += tl.sum(dp, axis=1)
++                d2f_acc += tl.sum(d2p, axis=1)
++
++            f_val = f_acc - 1.0
++            df_val = -r_exp * df_acc
++            d2f_val = r_exp * (r_exp - 1.0) * d2f_acc
++
++            tau_lo = tl.where(f_val < 0.0, tau_lo, tau)
++            tau_hi = tl.where(f_val < 0.0, tau, tau_hi)
++
++            denom = 2.0 * df_val * df_val - f_val * d2f_val
++            denom = tl.where(tl.abs(denom) < 1e-12, 1e-12, denom)
++            tau_h = tau - (2.0 * f_val * df_val) / denom
++            in_bounds = (tau_h >= tau_lo) & (tau_h <= tau_hi)
++            tau = tl.where(in_bounds, tau_h, 0.5 * (tau_lo + tau_hi))
++
++        # Final pass: O = P V.
++        acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
++        for start_j in range(start_n, end_n, BLOCK_N):
++            offs_n = start_j + tl.arange(0, BLOCK_N)
++            mask_n = offs_n < T
++            k_ptrs = (K_ptr + off_b * stride_kb + offs_n[None, :] * stride_kt
++                      + off_hkv * stride_kh + offs_d[:, None] * stride_kd)
++            v_ptrs = (V_ptr + off_b * stride_vb + offs_n[:, None] * stride_vt
++                      + off_hkv * stride_vh + offs_d[None, :] * stride_vd)
++            k_t = tl.load(k_ptrs, mask=mask_n[None, :], other=0.0)
++            v = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
++
++            qk = tl.dot(q, k_t).to(tl.float32) * (scale * alpha_m1)
++            valid = ((offs_n[None, :] <= offs_m[:, None])
++                     & mask_n[None, :] & mask_m[:, None])
++            if WINDOW_LEFT >= 0:
++                valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW_LEFT)
++
++            diff = qk - tau[:, None]
++            pos = valid & (diff > 0.0)
++            d_pos = tl.where(pos, diff, 0.0)
++            safe = tl.maximum(d_pos, 1e-20)
++            p = tl.where(pos, tl.exp(r_exp * tl.log(safe)), 0.0)
++            acc += tl.dot(p.to(v.dtype), v)
++
++        out_ptrs = (Out_ptr + off_b * stride_ob + offs_m[:, None] * stride_ot
++                    + off_hq * stride_oh + offs_d[None, :] * stride_od)
++        tl.store(out_ptrs, acc.to(Out_ptr.dtype.element_ty), mask=mask_m[:, None])
++
++        tau_ptrs = (Tau_ptr + off_b * stride_tb + off_hq * stride_th
++                    + offs_m * stride_tt)
++        tl.store(tau_ptrs, tau, mask=mask_m)
++
++    @triton.jit
++    def _adasplash_bwd_delta_kernel(
++        Q_ptr, K_ptr, V_ptr, dO_ptr, Tau_ptr, Delta_ptr,
++        stride_qb, stride_qt, stride_qh, stride_qd,
++        stride_kb, stride_kt, stride_kh, stride_kd,
++        stride_vb, stride_vt, stride_vh, stride_vd,
++        stride_dob, stride_dot, stride_doh, stride_dod,
++        stride_tb, stride_th, stride_tt,
++        T, scale, alpha, r_exp,
++        WINDOW_LEFT: tl.constexpr,
++        KV_REPEAT: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_N: tl.constexpr,
++        BLOCK_D: tl.constexpr,
++    ):
++        """delta_i = sum_j u_ij (dO_i . V_j) / sum_j u_ij."""
++        pid_m = tl.program_id(0)
++        off_b = tl.program_id(1)
++        off_hq = tl.program_id(2)
++        off_hkv = off_hq // KV_REPEAT
++
++        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++        offs_d = tl.arange(0, BLOCK_D)
++        mask_m = offs_m < T
++
++        q_ptrs = (Q_ptr + off_b * stride_qb + offs_m[:, None] * stride_qt
++                  + off_hq * stride_qh + offs_d[None, :] * stride_qd)
++        do_ptrs = (dO_ptr + off_b * stride_dob + offs_m[:, None] * stride_dot
++                   + off_hq * stride_doh + offs_d[None, :] * stride_dod)
++        q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
++        do = tl.load(do_ptrs, mask=mask_m[:, None], other=0.0)
++        tau = tl.load(Tau_ptr + off_b * stride_tb + off_hq * stride_th
++                      + offs_m * stride_tt, mask=mask_m, other=0.0)
++
++        min_q = pid_m * BLOCK_M
++        max_q = tl.minimum((pid_m + 1) * BLOCK_M, T)
++        if WINDOW_LEFT >= 0:
++            start_n = (tl.maximum(min_q - WINDOW_LEFT, 0) // BLOCK_N) * BLOCK_N
++        else:
++            start_n = 0
++        end_n = tl.cdiv(max_q, BLOCK_N) * BLOCK_N
++
++        alpha_m1 = alpha - 1.0
++        num = tl.zeros([BLOCK_M], dtype=tl.float32)
++        den = tl.zeros([BLOCK_M], dtype=tl.float32)
++
++        for start_j in range(start_n, end_n, BLOCK_N):
++            offs_n = start_j + tl.arange(0, BLOCK_N)
++            mask_n = offs_n < T
++            k_ptrs = (K_ptr + off_b * stride_kb + offs_n[None, :] * stride_kt
++                      + off_hkv * stride_kh + offs_d[:, None] * stride_kd)
++            v_ptrs = (V_ptr + off_b * stride_vb + offs_n[None, :] * stride_vt
++                      + off_hkv * stride_vh + offs_d[:, None] * stride_vd)
++            k_t = tl.load(k_ptrs, mask=mask_n[None, :], other=0.0)
++            v_t = tl.load(v_ptrs, mask=mask_n[None, :], other=0.0)
++
++            qk = tl.dot(q, k_t).to(tl.float32) * (scale * alpha_m1)
++            valid = ((offs_n[None, :] <= offs_m[:, None])
++                     & mask_n[None, :] & mask_m[:, None])
++            if WINDOW_LEFT >= 0:
++                valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW_LEFT)
++
++            diff = qk - tau[:, None]
++            pos = valid & (diff > 0.0)
++            d_pos = tl.where(pos, diff, 0.0)
++            safe = tl.maximum(d_pos, 1e-20)
++            u = tl.where(pos, tl.exp((r_exp - 1.0) * tl.log(safe)), 0.0)
++
++            dp = tl.dot(do, v_t).to(tl.float32)
++            num += tl.sum(u * dp, axis=1)
++            den += tl.sum(u, axis=1)
++
++        delta = num / tl.maximum(den, 1e-12)
++        tl.store(Delta_ptr + off_b * stride_tb + off_hq * stride_th
++                 + offs_m * stride_tt, delta, mask=mask_m)
++
++    @triton.jit
++    def _adasplash_bwd_dq_kernel(
++        Q_ptr, K_ptr, V_ptr, dO_ptr, Tau_ptr, Delta_ptr, dQ_ptr,
++        stride_qb, stride_qt, stride_qh, stride_qd,
++        stride_kb, stride_kt, stride_kh, stride_kd,
++        stride_vb, stride_vt, stride_vh, stride_vd,
++        stride_dob, stride_dot, stride_doh, stride_dod,
++        stride_tb, stride_th, stride_tt,
++        T, scale, alpha, r_exp,
++        WINDOW_LEFT: tl.constexpr,
++        KV_REPEAT: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_N: tl.constexpr,
++        BLOCK_D: tl.constexpr,
++    ):
++        pid_m = tl.program_id(0)
++        off_b = tl.program_id(1)
++        off_hq = tl.program_id(2)
++        off_hkv = off_hq // KV_REPEAT
++
++        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++        offs_d = tl.arange(0, BLOCK_D)
++        mask_m = offs_m < T
++
++        q_ptrs = (Q_ptr + off_b * stride_qb + offs_m[:, None] * stride_qt
++                  + off_hq * stride_qh + offs_d[None, :] * stride_qd)
++        do_ptrs = (dO_ptr + off_b * stride_dob + offs_m[:, None] * stride_dot
++                   + off_hq * stride_doh + offs_d[None, :] * stride_dod)
++        q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
++        do = tl.load(do_ptrs, mask=mask_m[:, None], other=0.0)
++        tau = tl.load(Tau_ptr + off_b * stride_tb + off_hq * stride_th
++                      + offs_m * stride_tt, mask=mask_m, other=0.0)
++        delta = tl.load(Delta_ptr + off_b * stride_tb + off_hq * stride_th
++                        + offs_m * stride_tt, mask=mask_m, other=0.0)
++
++        min_q = pid_m * BLOCK_M
++        max_q = tl.minimum((pid_m + 1) * BLOCK_M, T)
++        if WINDOW_LEFT >= 0:
++            start_n = (tl.maximum(min_q - WINDOW_LEFT, 0) // BLOCK_N) * BLOCK_N
++        else:
++            start_n = 0
++        end_n = tl.cdiv(max_q, BLOCK_N) * BLOCK_N
++
++        alpha_m1 = alpha - 1.0
++        dq_acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
++
++        for start_j in range(start_n, end_n, BLOCK_N):
++            offs_n = start_j + tl.arange(0, BLOCK_N)
++            mask_n = offs_n < T
++            k_ptrs = (K_ptr + off_b * stride_kb + offs_n[:, None] * stride_kt
++                      + off_hkv * stride_kh + offs_d[None, :] * stride_kd)
++            v_ptrs = (V_ptr + off_b * stride_vb + offs_n[None, :] * stride_vt
++                      + off_hkv * stride_vh + offs_d[:, None] * stride_vd)
++            k = tl.load(k_ptrs, mask=mask_n[:, None], other=0.0)
++            v_t = tl.load(v_ptrs, mask=mask_n[None, :], other=0.0)
++
++            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * (scale * alpha_m1)
++            valid = ((offs_n[None, :] <= offs_m[:, None])
++                     & mask_n[None, :] & mask_m[:, None])
++            if WINDOW_LEFT >= 0:
++                valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW_LEFT)
++
++            diff = qk - tau[:, None]
++            pos = valid & (diff > 0.0)
++            d_pos = tl.where(pos, diff, 0.0)
++            safe = tl.maximum(d_pos, 1e-20)
++            u = tl.where(pos, tl.exp((r_exp - 1.0) * tl.log(safe)), 0.0)
++
++            dp = tl.dot(do, v_t).to(tl.float32)
++            ds = u * (dp - delta[:, None])
++            dq_acc += tl.dot(ds.to(k.dtype), k)
++
++        dq_acc *= scale
++        dq_ptrs = (dQ_ptr + off_b * stride_qb + offs_m[:, None] * stride_qt
++                   + off_hq * stride_qh + offs_d[None, :] * stride_qd)
++        tl.store(dq_ptrs, dq_acc.to(dQ_ptr.dtype.element_ty), mask=mask_m[:, None])
++
++    @triton.jit
++    def _adasplash_bwd_dkv_kernel(
++        Q_ptr, K_ptr, V_ptr, dO_ptr, Tau_ptr, Delta_ptr, dK_ptr, dV_ptr,
++        stride_qb, stride_qt, stride_qh, stride_qd,
++        stride_kb, stride_kt, stride_kh, stride_kd,
++        stride_vb, stride_vt, stride_vh, stride_vd,
++        stride_dob, stride_dot, stride_doh, stride_dod,
++        stride_tb, stride_th, stride_tt,
++        T, scale, alpha, r_exp,
++        WINDOW_LEFT: tl.constexpr,
++        KV_REPEAT: tl.constexpr,
++        BLOCK_M: tl.constexpr,
++        BLOCK_N: tl.constexpr,
++        BLOCK_D: tl.constexpr,
++    ):
++        pid_n = tl.program_id(0)
++        off_b = tl.program_id(1)
++        off_hkv = tl.program_id(2)
++
++        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++        offs_d = tl.arange(0, BLOCK_D)
++        mask_n = offs_n < T
++
++        k_ptrs = (K_ptr + off_b * stride_kb + offs_n[:, None] * stride_kt
++                  + off_hkv * stride_kh + offs_d[None, :] * stride_kd)
++        v_ptrs = (V_ptr + off_b * stride_vb + offs_n[:, None] * stride_vt
++                  + off_hkv * stride_vh + offs_d[None, :] * stride_vd)
++        k = tl.load(k_ptrs, mask=mask_n[:, None], other=0.0)
++        v = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
++
++        min_k = pid_n * BLOCK_N
++        max_k = tl.minimum((pid_n + 1) * BLOCK_N - 1, T - 1)
++        start_m = (min_k // BLOCK_M) * BLOCK_M
++        if WINDOW_LEFT >= 0:
++            end_m = tl.minimum(
++                T, tl.cdiv(max_k + WINDOW_LEFT + 1, BLOCK_M) * BLOCK_M
++            )
++        else:
++            end_m = T
++
++        alpha_m1 = alpha - 1.0
++        dk_acc = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
++        dv_acc = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
++
++        for rep in range(KV_REPEAT):
++            off_hq = off_hkv * KV_REPEAT + rep
++            for start_i in range(start_m, end_m, BLOCK_M):
++                offs_m = start_i + tl.arange(0, BLOCK_M)
++                mask_m = offs_m < T
++
++                q_ptrs = (Q_ptr + off_b * stride_qb + offs_m[:, None] * stride_qt
++                          + off_hq * stride_qh + offs_d[None, :] * stride_qd)
++                do_ptrs = (dO_ptr + off_b * stride_dob + offs_m[:, None] * stride_dot
++                           + off_hq * stride_doh + offs_d[None, :] * stride_dod)
++                q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
++                do = tl.load(do_ptrs, mask=mask_m[:, None], other=0.0)
++                tau = tl.load(Tau_ptr + off_b * stride_tb + off_hq * stride_th
++                              + offs_m * stride_tt, mask=mask_m, other=0.0)
++                delta = tl.load(Delta_ptr + off_b * stride_tb + off_hq * stride_th
++                                + offs_m * stride_tt, mask=mask_m, other=0.0)
++
++                qk = tl.dot(q, tl.trans(k)).to(tl.float32) * (scale * alpha_m1)
++                valid = ((offs_n[None, :] <= offs_m[:, None])
++                         & mask_m[:, None] & mask_n[None, :])
++                if WINDOW_LEFT >= 0:
++                    valid = valid & ((offs_m[:, None] - offs_n[None, :]) <= WINDOW_LEFT)
++
++                diff = qk - tau[:, None]
++                pos = valid & (diff > 0.0)
++                d_pos = tl.where(pos, diff, 0.0)
++                safe = tl.maximum(d_pos, 1e-20)
++                p = tl.where(pos, tl.exp(r_exp * tl.log(safe)), 0.0)
++                u = tl.where(pos, tl.exp((r_exp - 1.0) * tl.log(safe)), 0.0)
++
++                dp = tl.dot(do, tl.trans(v)).to(tl.float32)
++                ds = u * (dp - delta[:, None])
++
++                dk_acc += tl.dot(tl.trans(ds.to(q.dtype)), q)
++                dv_acc += tl.dot(tl.trans(p.to(do.dtype)), do)
++
++        dk_acc *= scale
++        dk_ptrs = (dK_ptr + off_b * stride_kb + offs_n[:, None] * stride_kt
++                   + off_hkv * stride_kh + offs_d[None, :] * stride_kd)
++        dv_ptrs = (dV_ptr + off_b * stride_vb + offs_n[:, None] * stride_vt
++                   + off_hkv * stride_vh + offs_d[None, :] * stride_vd)
++        tl.store(dk_ptrs, dk_acc.to(dK_ptr.dtype.element_ty), mask=mask_n[:, None])
++        tl.store(dv_ptrs, dv_acc.to(dV_ptr.dtype.element_ty), mask=mask_n[:, None])
++
++    class _AdaSplashAttention(torch.autograd.Function):
++        @staticmethod
++        def forward(ctx, q, k, v, alpha: float, n_iter: int, window_left: int):
++            _check_entmax_args(alpha, n_iter)
++            q = q.contiguous()
++            k = k.contiguous()
++            v = v.contiguous()
++            b, t, hq, d = q.shape
++            hkv = k.shape[2]
++            if hq % hkv != 0:
++                raise ValueError("query heads must be divisible by KV heads")
++            if d not in {16, 32, 64, 128}:
++                raise ValueError(
++                    f"AdaSplash Triton kernels require head_dim in {{16, 32, 64, 128}}, got {d}"
++                )
++            kv_repeat = hq // hkv
++            scale = d ** -0.5
++            r_exp = 1.0 / (alpha - 1.0)
++
++            out = torch.empty_like(q)
++            tau = torch.empty((b, hq, t), device=q.device, dtype=torch.float32)
++
++            block_m = 64
++            block_n = 64
++            grid = (triton.cdiv(t, block_m), b, hq)
++            _adasplash_fwd_kernel[grid](
++                q, k, v, out, tau,
++                *q.stride(), *k.stride(), *v.stride(), *out.stride(), *tau.stride(),
++                t, scale, alpha, r_exp,
++                WINDOW_LEFT=window_left,
++                KV_REPEAT=kv_repeat,
++                N_ITER=n_iter,
++                BLOCK_M=block_m,
++                BLOCK_N=block_n,
++                BLOCK_D=d,
++                num_warps=4,
++                num_stages=2,
++            )
++            ctx.save_for_backward(q, k, v, tau)
++            ctx.alpha = float(alpha)
++            ctx.window_left = int(window_left)
++            return out
++
++        @staticmethod
++        def backward(ctx, grad_out):
++            q, k, v, tau = ctx.saved_tensors
++            grad_out = grad_out.contiguous()
++            b, t, hq, d = q.shape
++            hkv = k.shape[2]
++            kv_repeat = hq // hkv
++            scale = d ** -0.5
++            r_exp = 1.0 / (ctx.alpha - 1.0)
++
++            delta = torch.empty_like(tau)
++            dq = torch.empty_like(q)
++            dk = torch.empty_like(k)
++            dv = torch.empty_like(v)
++
++            block_m = 64
++            block_n = 64
++            grid_q = (triton.cdiv(t, block_m), b, hq)
++            _adasplash_bwd_delta_kernel[grid_q](
++                q, k, v, grad_out, tau, delta,
++                *q.stride(), *k.stride(), *v.stride(), *grad_out.stride(), *tau.stride(),
++                t, scale, ctx.alpha, r_exp,
++                WINDOW_LEFT=ctx.window_left,
++                KV_REPEAT=kv_repeat,
++                BLOCK_M=block_m,
++                BLOCK_N=block_n,
++                BLOCK_D=d,
++                num_warps=4,
++            )
++            _adasplash_bwd_dq_kernel[grid_q](
++                q, k, v, grad_out, tau, delta, dq,
++                *q.stride(), *k.stride(), *v.stride(), *grad_out.stride(), *tau.stride(),
++                t, scale, ctx.alpha, r_exp,
++                WINDOW_LEFT=ctx.window_left,
++                KV_REPEAT=kv_repeat,
++                BLOCK_M=block_m,
++                BLOCK_N=block_n,
++                BLOCK_D=d,
++                num_warps=4,
++            )
++            grid_kv = (triton.cdiv(t, block_n), b, hkv)
++            _adasplash_bwd_dkv_kernel[grid_kv](
++                q, k, v, grad_out, tau, delta, dk, dv,
++                *q.stride(), *k.stride(), *v.stride(), *grad_out.stride(), *tau.stride(),
++                t, scale, ctx.alpha, r_exp,
++                WINDOW_LEFT=ctx.window_left,
++                KV_REPEAT=kv_repeat,
++                BLOCK_M=block_m,
++                BLOCK_N=block_n,
++                BLOCK_D=d,
++                num_warps=4,
++            )
++            return dq, dk, dv, None, None, None
++
++
++@torch.compiler.disable
++def adasplash_attention(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    alpha: float = 1.5,
++    n_iter: int = 3,
++    window_left: int = -1,
++    dropout_p: float = 0.0,
++) -> torch.Tensor:
++    """Causal GQA alpha-entmax attention.
++
++    On CUDA BF16/FP16 this dispatches to the Triton kernels. Other placements
++    and dtypes use the PyTorch reference (chunked over queries). CUDA dropout
++    is deliberately rejected rather than silently falling back to a slow
++    quadratic reference during a full training run.
++    """
++    _check_entmax_args(alpha, n_iter)
++    if dropout_p > 0.0:
++        if q.is_cuda:
++            raise RuntimeError(
++                "AdaSplash Triton path does not implement dropout; set dropout=0.0"
++            )
++        return reference_entmax_attention(
++            q, k, v, alpha=alpha, n_iter=max(n_iter, 5),
++            window_left=window_left, dropout_p=dropout_p,
++        )
++
++    if q.is_cuda:
++        if not TRITON_AVAILABLE:
++            raise RuntimeError(
++                "AdaSplash on CUDA requires Triton (installed by the PyTorch CUDA "
++                "wheel). Run scripts/install.sh on the Linux GPU machine."
++            )
++        if q.dtype == torch.float32:
++            return reference_entmax_attention(
++                q, k, v, alpha=alpha, n_iter=max(n_iter, 5),
++                window_left=window_left, dropout_p=0.0,
++            )
++        return _AdaSplashAttention.apply(q, k, v, float(alpha), int(n_iter), int(window_left))
++
++    return reference_entmax_attention(
++        q, k, v, alpha=alpha, n_iter=max(n_iter, 5),
++        window_left=window_left, dropout_p=0.0,
++    )
+diff --git a/docs/SETUP.md b/docs/SETUP.md
+index a60e4cd..e931329 100644
+--- a/docs/SETUP.md
++++ b/docs/SETUP.md
+@@ -102,6 +102,19 @@ GPU_ID=0 OUT_DIR=runs/my_baseline_3b bash scripts/train.sh
+ 
+ Defaults: random initialization, seed 1337, 20 sequences per microbatch, four accumulation steps, 2048-token context, Muon plus AdamW, BF16, FlashAttention, Liger, compiled execution, and the 3B schedule. The historical run took about 11 hours after setup; hardware load, compilation, and storage affect this. First-use compilation takes time. Use a persistent session such as the course job scheduler or `tmux` for a long run.
+ 
++The launcher also exposes the optional alpha-entmax (AdaSplash) attention experiment:
++
++```bash
++# Candidate: alpha-entmax on every layer (removes the 144 sink parameters).
++GPU_ID=0 OUT_DIR=runs/adasplash_a15 ATTN_TYPE=adasplash bash scripts/train.sh
++
++# Ablation: alpha-entmax only on global layers, softmax+sink on local layers
++# (the setting used for ModernBERT in the AdaSplash paper).
++GPU_ID=0 OUT_DIR=runs/adasplash_global ATTN_TYPE=adasplash ADASPLASH_GLOBAL_ONLY=1 bash scripts/train.sh
++```
++
++`ATTN_TYPE` defaults to `softmax_sink`, so existing baseline commands are unchanged. `ENTMAX_ALPHA` (default `1.5`) must be in `(1.0, 2.0]`; `ENTMAX_N_ITER` (default `3`) controls the hybrid Halley-bisection iterations. With this Halley solver, an alpha above `1.5` requires `ENTMAX_N_ITER >= 5` (the trainer rejects the combination otherwise). The new options are also accepted directly by `train.py`. Resume a candidate run with the same `ATTN_TYPE`/`ADASPLASH_GLOBAL_ONLY` values; `train.py` rejects a mismatch with the checkpoint. Cached generation (`scripts/generate.py`) is not implemented for AdaSplash checkpoints; the frozen loss scorer and the four multiple-choice benchmarks use the full forward pass and work unchanged.
++
+ The launcher refuses to overwrite an existing run and waits if the selected GPU has a compute process. It does not reserve the GPU against another simultaneous launcher; follow the allocation system. An output-directory lock only protects that one directory.
+ 
+ Inspect and plot a run:
+diff --git a/experiments/adasplash/PROPOSAL.md b/experiments/adasplash/PROPOSAL.md
+new file mode 100644
+index 0000000..1e48edd
+--- /dev/null
++++ b/experiments/adasplash/PROPOSAL.md
+@@ -0,0 +1,146 @@
++# AdaSplash (alpha-entmax) — Track A experiment proposal
++
++Status: **implementation and CPU correctness checks complete; no GPU training run has been started.**
++Do not read this file as a result. The candidate and ablation rows below are planned, not measured.
++
++## Code revision
++
++Implementation currently lives in the uncommitted working tree:
++`adasplash_attn.py`, `tests/test_adasplash.py`, and edits to `model.py`,
++`train.py`, `inference.py`, `scripts/train.sh`, and `docs/SETUP.md`. Record the
++final commit hash/diff in the report before launching the GPU run.
++
++## Research question
++
++Does replacing the baseline's dense softmax attention (plus learned zero-value
++sink) with alpha-entmax attention lower full-vocabulary next-token CE at the
++same 2,999,910,400-token budget, starting from random weights?
++
++## Hypothesis and mechanism
++
++Softmax assigns nonzero probability to every visible key. Alpha-entmax
++(`alpha > 1`) assigns exact zeros to scores below a data-dependent threshold,
++so attention mass can concentrate on a few relevant keys. If the baseline's
++learned sink is compensating for softmax's dense allocation, then exact sparse
++normalization may learn a better model from the same data. The primary risk is
++that sparse attention loses useful long-range context, especially on the six
++global/NoPE layers.
++
++## Control and treatment
++
++- **Control:** the unchanged baseline run in `experiments/baseline/`
++  (softmax + learned sink, seeded 1337). Its final frozen-validation CE is
++  `3.0084682926535606` at step 18,310 / 2,999,910,400 tokens. Its data
++  fingerprint (`fa8e5650...5e7680`) and model configuration are recorded in
++  `experiments/baseline/metrics.jsonl`.
++- **Candidate:** identical recipe, data, schedule, batch geometry, seed, and
++  token budget; only `attn_type` changes to `adasplash` with `alpha=1.5`,
++  `n_iter=3`, applied to every layer. Sinks are removed on those layers.
++- **Ablation:** global-only alpha-entmax (softmax + sink remains on the 12
++  local/windowed layers), matching the ModernBERT setting in the AdaSplash
++  paper. This tests whether the effect comes from the global layers or from
++  local attention too.
++
++One main factor changes in the primary comparison; the ablation changes the
++placement of the same factor.
++
++## Parameters
++
++| Model | Total = trainable | Sinks | Within 131,846,415–161,145,617? |
++|---|---:|---:|---|
++| Baseline softmax+sink | 146,496,016 | 144 | yes |
++| AdaSplash, all layers | 146,495,872 | 0 | yes |
++| AdaSplash, global only | 146,495,968 | 96 | yes |
++
++The model is dense (no experts or auxiliary heads); active-per-token equals the
++total. The only parameter delta is the removed sink logits. All values were
++checked by `tests/test_adasplash.py` with the real 18-layer configuration.
++
++## Data and protocol
++
++- Same reconstructed corpus and prepared files as the control; reuse the
++  control's data fingerprint. Do not change bytes, tokenizer, context (2048),
++  mixture, ordering, or validation stream.
++- Exact budget: 18,310 updates x 163,840 tokens = 2,999,910,400 predicted
++  targets. Validation every 250 updates and at the exact final budget.
++- Primary metric: full-vocabulary next-token CE over the frozen 128 x 2048
++  validation targets. Perplexity is `exp(CE)`. Task suite: HellaSwag
++  `acc_norm`, PIQA `acc`, ARC-Easy `acc`, ARC-Challenge `acc_norm`, no
++  `--limit`.
++- Seed 1337. One seed is a preliminary observation; repeats require allocated
++  GPU budget.
++
++## Commands
++
++```bash
++# Control (already completed as experiments/baseline; rerun only if the
++# prepared bytes or code path differ)
++GPU_ID=0 OUT_DIR=runs/control_3b bash scripts/train.sh
++
++# Candidate: all-layer alpha-entmax, changing only the attention activation
++GPU_ID=0 OUT_DIR=runs/adasplash_a15 ATTN_TYPE=adasplash bash scripts/train.sh
++
++# Ablation: alpha-entmax only on global layers
++GPU_ID=0 OUT_DIR=runs/adasplash_global ATTN_TYPE=adasplash \
++  ADASPLASH_GLOBAL_ONLY=1 bash scripts/train.sh
++```
++
++Resume with the same `ATTN_TYPE`/`ADASPLASH_GLOBAL_ONLY` values; the trainer
++rejects a mismatch with the checkpoint.
++
++## Correctness checks performed (CPU)
++
++| Check | Result |
++|---|---|
++| Alpha-entmax reference vs 200-iteration bisection / finite differences (float64) | pass; gradient matches the analytic Jacobian to ~1e-16 |
++| Chunked reference vs full `[B,H,T,T]` reference (float32/float64, GQA, window) | pass |
++| `torch.autograd.gradcheck` of the reference attention | pass |
++| Full-model causality with non-zero residual projections (both attention modes) | pass (exact zero prefix change) |
++| Next-token loss equals direct shifted-target CE | pass |
++| Parameter inventory and optimizer coverage | pass: 146,496,016 / 146,495,872 / 146,495,968 |
++| One optimizer step (forward, backward, Muon+AdamW) finite | pass |
++| State-dict round-trip preserves logits | pass |
++| Triton kernels vs reference on CPU Triton interpreter: forward and dQ/dK/dV, T=17/70, full/window, GQA 2:1 and 4:1 | pass (atol 2e-4 / 3e-4) |
++| Triton interpreter future-token perturbation leaves prefix unchanged | pass |
++| CUDA/Triton test on the actual 3090 | **not run yet** (no GPU in this environment) |
++| `scripts/verify_artifacts.py --checkpoints none` | pass |
++| `check_starter.py` parser defaults + launcher mock (UTF-8/POSIX) | pass; full Windows run is blocked by path/shebang handling, run it on Linux |
++
++## Risks and limitations
++
++- Alpha is fixed at 1.5 from random initialization, following the paper's GPT-2
++  experiment. The paper anneals alpha for ModernBERT continuous pretraining; if
++  the pilot diverges, an annealed schedule is the first follow-up. With the
++  Halley solver, alpha > 1.5 requires at least five iterations (the code
++  enforces this); alpha = 1.5 and the suggested 1.25 ablation use three.
++- The Triton kernels are dense-tiled (no block mask). At T=2048 the paper's
++  block-sparse variant is not expected to help, but the extra QK passes may
++  make attention slower than FlashAttention-2. Track A is equal-token, so this
++  affects cost, not the primary metric; measure and report it.
++- Cached KV decoding is not implemented for AdaSplash. The frozen loss scorer
++  and the four multiple-choice benchmarks use full forward passes and work;
++  `scripts/generate.py` intentionally refuses AdaSplash checkpoints.
++- A single seed cannot establish a robust win. The control's and candidate's
++  runs must use the same prepared bytes and the same code path around the
++  modification.
++- The existing baseline predates the added attention dispatch. Its default
++  `softmax_sink` path is unchanged by this patch, but a matched control rerun on
++  the final code revision is the cleanest audit.
++
++## Experiment ledger
++
++| Run | Change / hypothesis | Seed | Tokens | GPU-hours | Result / status | Next decision |
++|---|---|---:|---:|---:|---|---|
++| control | Baseline softmax+sink, reconstructed corpus | 1337 | 2,999,910,400 | not recorded; run README reports 03:58:59 training duration | **Completed**: final CE 3.0084682926535606 | Reference for A/B |
++| candidate | All-layer alpha-entmax, alpha=1.5, n_iter=3 | 1337 | 2,999,910,400 | not yet measured | **Planned; not run** | Run after GPU correctness + bounded pilot |
++| ablation | Global-only alpha-entmax | 1337 | 2,999,910,400 | not yet measured | **Planned; not run** | Decide whether local layers help |
++
++## Primary references
++
++- N. Goncalves, M. Treviso, A. F. T. Martins. "AdaSplash: Adaptive Sparse
++  Flash Attention." ICML 2025, arXiv:2502.12082v2.
++  Code: https://github.com/deep-spin/adasplash
++- N. M. T. Goncalves et al. "AdaSplash-2: Faster Differentiable Sparse
++  Attention." arXiv:2604.15180v1 (2026). Considered but not implemented: its
++  histogram/block-sparse machinery targets long contexts (4K–128K); at
++  T=2048 the dense hybrid is the appropriate first experiment.
+diff --git a/inference.py b/inference.py
+index 667e44a..867917f 100644
+--- a/inference.py
++++ b/inference.py
+@@ -28,6 +28,11 @@ class KVGenerator:
+             raise ValueError("Invalid batch_size, prefill_chunk_size, temperature, top_k, or top_p")
+         if model.cfg.head_dim % 16:
+             raise ValueError("Cached FlashAttention RoPE requires head_dim divisible by 16")
++        if any(getattr(block.attn, "use_adasplash", False) for block in model.blocks):
++            raise ValueError(
++                "KVGenerator does not implement cached AdaSplash decoding; "
++                "use the full-sequence loss/benchmark evaluators instead."
++            )
+         self.model = model
+         self.batch_size = batch_size
+         self.temperature = temperature
+diff --git a/model.py b/model.py
+index 4e1fcc0..816f13f 100644
+--- a/model.py
++++ b/model.py
+@@ -15,6 +15,7 @@ from attention_sinks import (
+     flash_attention_with_sink,
+     sdpa_attention_with_sink,
+ )
++from adasplash_attn import adasplash_attention
+ 
+ try:
+     from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
+@@ -43,6 +44,16 @@ class MiniPLEConfig:
+     attention_pattern: str = "GGLLLGLLLGLLLGLLLG"
+     global_nope: bool = True  # Local layers keep RoPE; global layers omit it.
+ 
++    # Attention activation. "softmax_sink" is the supplied baseline (dense
++    # softmax plus one learned zero-value sink per head). "adasplash" replaces
++    # softmax with alpha-entmax and therefore removes the sink on those layers.
++    # adasplash_global_only keeps softmax+sink on local/windowed layers, which
++    # follows the AdaSplash paper's ModernBERT setting.
++    attn_type: str = "softmax_sink"
++    entmax_alpha: float = 1.5
++    entmax_n_iter: int = 3
++    adasplash_global_only: bool = False
++
+     # Gemma-4-inspired per-layer token memory.
+     ple_dim: int = 64
+ 
+@@ -98,6 +109,18 @@ class MiniPLEConfig:
+             raise ValueError("attn_backend must be one of: auto, flash, sdpa")
+         if self.loss_backend not in {"auto", "torch", "liger", "chunked"}:
+             raise ValueError("loss_backend must be one of: auto, torch, liger, chunked")
++        if self.attn_type not in {"softmax_sink", "adasplash"}:
++            raise ValueError("attn_type must be one of: softmax_sink, adasplash")
++        if not math.isfinite(self.entmax_alpha) or not (1.0 < self.entmax_alpha <= 2.0):
++            raise ValueError("entmax_alpha must be finite and in (1.0, 2.0]")
++        if self.entmax_n_iter < 1:
++            raise ValueError("entmax_n_iter must be >= 1")
++        if self.attn_type == "adasplash" and self.entmax_alpha > 1.5 and self.entmax_n_iter < 5:
++            raise ValueError(
++                "entmax_alpha > 1.5 requires entmax_n_iter >= 5 with the Halley solver"
++            )
++        if not isinstance(self.adasplash_global_only, bool):
++            raise ValueError("adasplash_global_only must be a boolean")
+ 
+ 
+ class RotaryEmbedding(nn.Module):
+@@ -130,6 +153,10 @@ class GQAAttention(nn.Module):
+         self.cfg = cfg
+         self.is_local = is_local
+         self.kv_repeat = cfg.n_heads // cfg.n_kv_heads
++        self.use_adasplash = (
++            cfg.attn_type == "adasplash"
++            and (not cfg.adasplash_global_only or not is_local)
++        )
+ 
+         self.norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
+         self.q_width = cfg.n_heads * cfg.head_dim
+@@ -148,7 +175,11 @@ class GQAAttention(nn.Module):
+             RotaryEmbedding(cfg.head_dim, cfg.max_seq_len, cfg.rope_base)
+             if is_local or not cfg.global_nope else None
+         )
+-        self.sink_logits = nn.Parameter(torch.zeros(cfg.n_heads))
++        # Alpha-entmax produces exact zeros and has no normalizing sink. Do not
++        # allocate an unused learned sink on layers that use it.
++        self.sink_logits = (
++            None if self.use_adasplash else nn.Parameter(torch.zeros(cfg.n_heads))
++        )
+ 
+         self.out_proj = nn.Linear(self.q_width, cfg.d_model, bias=False)
+ 
+@@ -186,6 +217,11 @@ class GQAAttention(nn.Module):
+         q = self.q_norm(q).to(v.dtype)
+         k = self.k_norm(k).to(v.dtype)
+         if kv_cache is not None:
++            if self.use_adasplash:
++                raise RuntimeError(
++                    "Cached decoding is not implemented for AdaSplash attention; "
++                    "train/evaluate this checkpoint with the full forward pass."
++                )
+             out = cached_attention_with_sink(
+                 q, k, v, kv_cache[0], kv_cache[1], cache_lengths, self.sink_logits,
+                 window_left=self.cfg.local_window - 1 if self.is_local else -1,
+@@ -198,6 +234,17 @@ class GQAAttention(nn.Module):
+             q = self.rope(q)
+             k = self.rope(k)
+ 
++        if self.use_adasplash:
++            window_left = self.cfg.local_window - 1 if self.is_local else -1
++            out = adasplash_attention(
++                q, k, v,
++                alpha=self.cfg.entmax_alpha,
++                n_iter=self.cfg.entmax_n_iter,
++                window_left=window_left,
++                dropout_p=self.cfg.dropout if self.training else 0.0,
++            )
++            return self.out_proj(out.reshape(b, t, self.q_width))
++
+         if self._use_flash(q):
+             # FlashAttention supports GQA without physically duplicating K/V heads.
+             window = (self.cfg.local_window - 1, 0) if self.is_local else (-1, -1)
+@@ -280,7 +327,8 @@ class MiniPLE(nn.Module):
+ 
+     Global layers: 1, 2, 6, 10, 14, 18; all other layers are local.
+     Local layers use RoPE; global layers default to NoPE.
+-    Every attention head has a learned zero-value softmax sink.
++    Baseline attention heads have a learned zero-value softmax sink; layers
++    configured with attn_type="adasplash" use alpha-entmax and no sink.
+     The output head is tied to the token embedding.
+     """
+ 
+diff --git a/scripts/train.sh b/scripts/train.sh
+index f0a215a..3035b6f 100644
+--- a/scripts/train.sh
++++ b/scripts/train.sh
+@@ -10,6 +10,10 @@ stage1_tokens="${STAGE1_TOKENS:-2100000000}"
+ decay_tokens="${DECAY_TOKENS:-900000000}"
+ mix_start_tokens="${MIX_START_TOKENS:-1500000000}"
+ warmup_tokens="${WARMUP_TOKENS:-10000000}"
++attn_type="${ATTN_TYPE:-softmax_sink}"
++entmax_alpha="${ENTMAX_ALPHA:-1.5}"
++entmax_n_iter="${ENTMAX_N_ITER:-3}"
++adasplash_global_only="${ADASPLASH_GLOBAL_ONLY:-0}"
+ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+ export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-4}"
+ export PYTHONUNBUFFERED=1
+@@ -58,6 +62,10 @@ while [[ -n "$(nvidia-smi -i "$gpu_id" --query-compute-apps=pid --format=csv,noh
+   echo "$(date -Is) Waiting for GPU $gpu_id" >>"$out_dir/job.log"
+   sleep 60
+ done
++attn_args=(--attn-type "$attn_type" --entmax-alpha "$entmax_alpha" --entmax-n-iter "$entmax_n_iter")
++if [[ "$adasplash_global_only" == "1" ]]; then
++  attn_args+=(--adasplash-global-only)
++fi
+ printf '%s\n' training >"$out_dir/status"
+ "$python_bin" -u train.py --data-dir "$data_dir" --out-dir "$out_dir" \
+   --stage1-tokens "$stage1_tokens" --decay-tokens "$decay_tokens" \
+@@ -65,6 +73,7 @@ printf '%s\n' training >"$out_dir/status"
+   --micro-batch 20 --grad-accum 4 --seq-len 2048 \
+   --lr 6e-4 --muon-lr 8e-4 --warmup-tokens "$warmup_tokens" \
+   --attn flash --loss-backend liger --dtype bf16 \
++  "${attn_args[@]}" \
+   --sampled-softmax pr360 --full-softmax-at-decay \
+   --compile --compile-mode max-autotune-no-cudagraphs \
+   --log-interval 10 --eval-interval 250 --eval-sequences 128 --save-interval 1000 --seed 1337 \
+diff --git a/tests/test_adasplash.py b/tests/test_adasplash.py
+new file mode 100644
+index 0000000..084246a
+--- /dev/null
++++ b/tests/test_adasplash.py
+@@ -0,0 +1,441 @@
++"""Correctness and compliance checks for the optional AdaSplash attention path.
++
++The tests that need Triton/CUDA are skipped on CPU-only machines; the
++reference-math, parameter-inventory, causality, and configuration tests run
++everywhere. Set TRITON_INTERPRET=1 with a CPU Triton installation to exercise
++the kernels without a GPU.
++"""
++from __future__ import annotations
++
++import gc
++import math
++import os
++from dataclasses import asdict
++from pathlib import Path
++import sys
++import unittest
++
++import torch
++import torch.nn.functional as F
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++from adasplash_attn import (  # noqa: E402
++    TRITON_AVAILABLE,
++    adasplash_attention,
++    reference_entmax_attention,
++)
++from model import MiniPLE, MiniPLEConfig  # noqa: E402
++from muon import MuonAdamW  # noqa: E402
++
++BASELINE_PARAMS = 146_496_016
++ADASPLASH_PARAMS = 146_495_872
++ADASPLASH_GLOBAL_PARAMS = 146_495_968
++PARAM_BAND = (131_846_415, 161_145_617)
++
++
++def _tiny_config(**overrides):
++    values = dict(
++        vocab_size=64,
++        max_seq_len=16,
++        n_layers=2,
++        d_model=32,
++        d_ff=64,
++        n_heads=2,
++        n_kv_heads=1,
++        head_dim=16,
++        local_window=4,
++        attention_pattern="GL",
++        ple_dim=8,
++        attn_backend="sdpa",
++        loss_backend="chunked",
++    )
++    values.update(overrides)
++    return MiniPLEConfig(**values)
++
++
++class EntmaxReferenceTests(unittest.TestCase):
++    def test_chunked_reference_matches_full_matrix(self):
++        torch.manual_seed(0)
++        for dtype in (torch.float32, torch.float64):
++            q = torch.randn(2, 37, 4, 16, dtype=dtype)
++            k = torch.randn(2, 37, 2, 16, dtype=dtype)
++            v = torch.randn(2, 37, 2, 16, dtype=dtype)
++            for window_left in (-1, 7):
++                with self.subTest(dtype=dtype, window_left=window_left):
++                    chunked = reference_entmax_attention(
++                        q, k, v, alpha=1.5, n_iter=8,
++                        window_left=window_left, query_chunk_size=13,
++                    )
++                    full = reference_entmax_attention(
++                        q, k, v, alpha=1.5, n_iter=8,
++                        window_left=window_left, query_chunk_size=0,
++                    )
++                    atol = 1e-12 if dtype == torch.float64 else 2e-6
++                    self.assertLess((chunked - full).abs().max().item(), atol)
++
++    def test_reference_gradients_are_correct(self):
++        torch.manual_seed(0)
++        q = torch.randn(1, 6, 2, 4, dtype=torch.float64, requires_grad=True)
++        k = torch.randn(1, 6, 1, 4, dtype=torch.float64, requires_grad=True)
++        v = torch.randn(1, 6, 1, 4, dtype=torch.float64, requires_grad=True)
++
++        def attention(qq, kk, vv):
++            return reference_entmax_attention(
++                qq, kk, vv, alpha=1.5, n_iter=8,
++                window_left=4, query_chunk_size=0,
++            )
++
++        self.assertTrue(torch.autograd.gradcheck(
++            attention, (q, k, v), eps=1e-6, atol=2e-5, rtol=2e-4,
++        ))
++
++    def test_future_keys_and_values_do_not_change_prefix(self):
++        torch.manual_seed(0)
++        q = torch.randn(1, 16, 4, 16, dtype=torch.float64)
++        k = torch.randn(1, 16, 2, 16, dtype=torch.float64)
++        v = torch.randn(1, 16, 2, 16, dtype=torch.float64)
++        future = 10
++        k2, v2 = k.clone(), v.clone()
++        k2[:, future:] = torch.randn_like(k2[:, future:])
++        v2[:, future:] = torch.randn_like(v2[:, future:])
++
++        for window_left in (-1, 7):
++            with self.subTest(window_left=window_left):
++                out1 = reference_entmax_attention(
++                    q, k, v, alpha=1.5, n_iter=8,
++                    window_left=window_left, query_chunk_size=0,
++                )
++                out2 = reference_entmax_attention(
++                    q, k2, v2, alpha=1.5, n_iter=8,
++                    window_left=window_left, query_chunk_size=0,
++                )
++                self.assertEqual(
++                    (out1[:, :future] - out2[:, :future]).abs().max().item(), 0.0
++                )
++
++    def test_cpu_wrapper_matches_reference(self):
++        torch.manual_seed(0)
++        q = torch.randn(2, 19, 4, 16)
++        k = torch.randn(2, 19, 2, 16)
++        v = torch.randn(2, 19, 2, 16)
++        wrapped = adasplash_attention(q, k, v, alpha=1.5, n_iter=5, window_left=5)
++        reference = reference_entmax_attention(
++            q, k, v, alpha=1.5, n_iter=5, window_left=5, query_chunk_size=0,
++        )
++        self.assertEqual((wrapped - reference).abs().max().item(), 0.0)
++
++    def test_invalid_parameters_are_rejected(self):
++        q = torch.randn(1, 4, 1, 16)
++        for alpha, n_iter in ((1.0, 3), (2.01, 3), (1.5, 0), (1.75, 3)):
++            with self.subTest(alpha=alpha, n_iter=n_iter):
++                with self.assertRaises(ValueError):
++                    reference_entmax_attention(q, q, q, alpha=alpha, n_iter=n_iter)
++
++
++class ModelIntegrationTests(unittest.TestCase):
++    @staticmethod
++    def _sink_count(model):
++        return sum(
++            block.attn.sink_logits.numel()
++            for block in model.blocks
++            if block.attn.sink_logits is not None
++        )
++
++    def test_full_model_parameter_inventory(self):
++        cases = (
++            (MiniPLEConfig(), BASELINE_PARAMS, 144),
++            (MiniPLEConfig(attn_type="adasplash"), ADASPLASH_PARAMS, 0),
++            (
++                MiniPLEConfig(attn_type="adasplash", adasplash_global_only=True),
++                ADASPLASH_GLOBAL_PARAMS,
++                12 * 8,
++            ),
++        )
++        for cfg, expected, expected_sinks in cases:
++            with self.subTest(attn_type=cfg.attn_type,
++                              global_only=cfg.adasplash_global_only):
++                model = MiniPLE(cfg)
++                try:
++                    count = model.num_parameters()
++                    self.assertEqual(count, expected)
++                    self.assertGreaterEqual(count, PARAM_BAND[0])
++                    self.assertLessEqual(count, PARAM_BAND[1])
++                    self.assertEqual(self._sink_count(model), expected_sinks)
++                finally:
++                    del model
++                    gc.collect()
++
++    def test_optimizer_still_covers_every_parameter(self):
++        model = MiniPLE(_tiny_config(attn_type="adasplash"))
++        optimizer = MuonAdamW(
++            model, lr=6e-4, muon_lr=8e-4, weight_decay=0.1, betas=(0.9, 0.95)
++        )
++        self.assertEqual(len(optimizer.param_groups), 2)
++        grouped = {
++            id(p) for group in optimizer.param_groups for p in group["params"]
++        }
++        expected = {id(p) for p in model.parameters() if p.requires_grad}
++        self.assertEqual(grouped, expected)
++        self.assertEqual(
++            sum(p.numel() for group in optimizer.param_groups for p in group["params"]),
++            model.num_parameters(),
++        )
++
++    def test_config_roundtrip_and_legacy_defaults(self):
++        cfg = MiniPLEConfig(
++            attn_type="adasplash",
++            entmax_alpha=1.75,
++            entmax_n_iter=5,
++            adasplash_global_only=True,
++        )
++        restored = MiniPLEConfig.from_checkpoint(asdict(cfg))
++        for key in ("attn_type", "entmax_alpha", "entmax_n_iter",
++                    "adasplash_global_only"):
++            self.assertEqual(getattr(restored, key), getattr(cfg, key))
++
++        legacy = asdict(MiniPLEConfig())
++        for key in ("attn_type", "entmax_alpha", "entmax_n_iter",
++                    "adasplash_global_only"):
++            legacy.pop(key)
++        restored_legacy = MiniPLEConfig.from_checkpoint(legacy)
++        self.assertEqual(restored_legacy.attn_type, "softmax_sink")
++        self.assertEqual(restored_legacy.entmax_alpha, 1.5)
++        self.assertEqual(restored_legacy.entmax_n_iter, 3)
++        self.assertFalse(restored_legacy.adasplash_global_only)
++
++    def test_invalid_config_is_rejected(self):
++        for kwargs in (
++            dict(attn_type="not-an-attention"),
++            dict(attn_type="adasplash", entmax_alpha=1.0),
++            dict(attn_type="adasplash", entmax_alpha=2.5),
++            dict(attn_type="adasplash", entmax_n_iter=0),
++            dict(attn_type="adasplash", entmax_alpha=1.75, entmax_n_iter=3),
++        ):
++            with self.subTest(kwargs=kwargs):
++                with self.assertRaises(ValueError):
++                    MiniPLEConfig(**kwargs).validate()
++
++    def test_full_model_causality_with_nonzero_residuals(self):
++        # The supplied model zero-initializes attn.out_proj and mlp.fc2, which
++        # would hide an attention future-leak. Randomize those projections so
++        # the test actually exercises the attention path.
++        for global_only in (False, True):
++            with self.subTest(global_only=global_only):
++                cfg = _tiny_config(
++                    attn_type="adasplash",
++                    entmax_n_iter=5,
++                    adasplash_global_only=global_only,
++                )
++                torch.manual_seed(0)
++                model = MiniPLE(cfg).eval()
++                with torch.no_grad():
++                    for block in model.blocks:
++                        block.attn.out_proj.weight.normal_(0.0, 0.02)
++                        block.mlp.fc2.weight.normal_(0.0, 0.02)
++
++                x1 = torch.randint(0, cfg.vocab_size, (1, 16))
++                x2 = x1.clone()
++                x2[:, 10:] = torch.randint(0, cfg.vocab_size, (1, 6))
++                with torch.no_grad():
++                    logits1 = model(x1, return_logits=True)["logits"]
++                    logits2 = model(x2, return_logits=True)["logits"]
++                self.assertEqual(
++                    (logits1[:, :10] - logits2[:, :10]).abs().max().item(), 0.0
++                )
++
++    def test_state_dict_roundtrip_preserves_logits(self):
++        torch.manual_seed(0)
++        cfg = _tiny_config(attn_type="adasplash")
++        source = MiniPLE(cfg).eval()
++        restored = MiniPLE(cfg).eval()
++        restored.load_state_dict(source.state_dict(), strict=True)
++        x = torch.randint(0, cfg.vocab_size, (2, 16))
++        with torch.no_grad():
++            a = source(x, return_logits=True)["logits"]
++            b = restored(x, return_logits=True)["logits"]
++        self.assertEqual((a - b).abs().max().item(), 0.0)
++
++    def test_one_training_step_is_finite(self):
++        torch.manual_seed(0)
++        cfg = _tiny_config(attn_type="adasplash")
++        model = MiniPLE(cfg)
++        optimizer = MuonAdamW(
++            model, lr=6e-4, muon_lr=8e-4, weight_decay=0.1, betas=(0.9, 0.95)
++        )
++        x = torch.randint(0, cfg.vocab_size, (2, 16))
++        y = torch.randint(0, cfg.vocab_size, (2, 16))
++        loss = model(x, y)
++        self.assertTrue(math.isfinite(loss.item()))
++        loss.backward()
++        self.assertIsNotNone(model.blocks[0].attn.qkv_proj.weight.grad)
++        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
++        self.assertTrue(math.isfinite(float(grad_norm)))
++        optimizer.step()
++        optimizer.zero_grad(set_to_none=True)
++        for parameter in model.parameters():
++            self.assertTrue(torch.isfinite(parameter).all().item())
++
++    def test_next_token_loss_still_matches_shifted_targets(self):
++        torch.manual_seed(0)
++        cfg = _tiny_config(attn_type="adasplash")
++        model = MiniPLE(cfg)
++        x = torch.randint(0, cfg.vocab_size, (2, 16))
++        y = torch.randint(0, cfg.vocab_size, (2, 16))
++        loss = model(x, y)
++        logits = model(x, return_logits=True)["logits"]
++        direct = F.cross_entropy(logits.reshape(-1, cfg.vocab_size).float(), y.reshape(-1))
++        self.assertAlmostEqual(loss.item(), direct.item(), places=5)
++
++    def test_cached_decoding_is_rejected_clearly(self):
++        cfg = _tiny_config(attn_type="adasplash")
++        model = MiniPLE(cfg).eval()
++        x = torch.randn(1, 8, cfg.d_model)
++        with self.assertRaisesRegex(RuntimeError, "Cached decoding"):
++            model.blocks[0].attn(x, None, kv_cache=(None, None), cache_lengths=None)
++
++
++@unittest.skipUnless(
++    torch.cuda.is_available() and TRITON_AVAILABLE,
++    "requires CUDA and Triton",
++)
++class TritonKernelTests(unittest.TestCase):
++    def _check_case(self, batch, seq_len, heads, kv_heads, head_dim, window_left):
++        torch.manual_seed(1337)
++        device = torch.device("cuda")
++        q = torch.randn(batch, seq_len, heads, head_dim, device=device,
++                        dtype=torch.bfloat16, requires_grad=True)
++        k = torch.randn(batch, seq_len, kv_heads, head_dim, device=device,
++                        dtype=torch.bfloat16, requires_grad=True)
++        v = torch.randn(batch, seq_len, kv_heads, head_dim, device=device,
++                        dtype=torch.bfloat16, requires_grad=True)
++
++        out = adasplash_attention(
++            q, k, v, alpha=1.5, n_iter=3, window_left=window_left
++        )
++        grad_out = torch.randn_like(out)
++        dq, dk, dv = torch.autograd.grad(out, (q, k, v), grad_out)
++
++        qr = q.detach().float().requires_grad_(True)
++        kr = k.detach().float().requires_grad_(True)
++        vr = v.detach().float().requires_grad_(True)
++        out_ref = reference_entmax_attention(
++            qr, kr, vr, alpha=1.5, n_iter=8,
++            window_left=window_left, query_chunk_size=0,
++        )
++        dqr, dkr, dvr = torch.autograd.grad(
++            out_ref, (qr, kr, vr), grad_out.float()
++        )
++
++        torch.testing.assert_close(
++            out.float(), out_ref, atol=3e-2, rtol=5e-2,
++            msg=f"forward mismatch (window={window_left})",
++        )
++        for name, got, expected in (
++            ("dq", dq.float(), dqr),
++            ("dk", dk.float(), dkr),
++            ("dv", dv.float(), dvr),
++        ):
++            torch.testing.assert_close(
++                got, expected, atol=4e-2, rtol=6e-2,
++                msg=f"{name} mismatch (window={window_left})",
++            )
++
++    def test_triton_matches_reference_forward_and_backward(self):
++        self._check_case(2, 70, 4, 2, 32, -1)
++        self._check_case(2, 64, 4, 2, 32, 7)
++        self._check_case(1, 64, 8, 2, 64, -1)
++
++
++@unittest.skipUnless(TRITON_AVAILABLE, "requires Triton")
++class TritonInterpreterTests(unittest.TestCase):
++    def test_kernels_match_reference_on_cpu_interpreter(self):
++        if torch.cuda.is_available():
++            self.skipTest("CUDA test covers the kernels on this machine")
++        if os.environ.get("TRITON_INTERPRET") != "1":
++            self.skipTest("set TRITON_INTERPRET=1 to run Triton on CPU")
++
++        from adasplash_attn import _AdaSplashAttention  # noqa: WPS433
++
++        cases = (
++            (17, 2, 1, 16, 5),
++            (70, 2, 1, 16, -1),
++            (70, 4, 1, 16, 7),
++        )
++        for seq_len, heads, kv_heads, head_dim, window_left in cases:
++            with self.subTest(seq_len=seq_len, heads=heads, window_left=window_left):
++                torch.manual_seed(0)
++                q = torch.randn(1, seq_len, heads, head_dim,
++                                dtype=torch.float32, requires_grad=True)
++                k = torch.randn(1, seq_len, kv_heads, head_dim,
++                                dtype=torch.float32, requires_grad=True)
++                v = torch.randn(1, seq_len, kv_heads, head_dim,
++                                dtype=torch.float32, requires_grad=True)
++                out = _AdaSplashAttention.apply(q, k, v, 1.5, 3, window_left)
++                grad_out = torch.randn_like(out)
++                dq, dk, dv = torch.autograd.grad(out, (q, k, v), grad_out)
++
++                qr = q.detach().clone().requires_grad_(True)
++                kr = k.detach().clone().requires_grad_(True)
++                vr = v.detach().clone().requires_grad_(True)
++                out_ref = reference_entmax_attention(
++                    qr, kr, vr, alpha=1.5, n_iter=8,
++                    window_left=window_left, query_chunk_size=0,
++                )
++                dqr, dkr, dvr = torch.autograd.grad(out_ref, (qr, kr, vr), grad_out)
++
++                torch.testing.assert_close(out, out_ref, atol=2e-4, rtol=2e-3)
++                torch.testing.assert_close(dq, dqr, atol=3e-4, rtol=3e-3)
++                torch.testing.assert_close(dk, dkr, atol=3e-4, rtol=3e-3)
++                torch.testing.assert_close(dv, dvr, atol=3e-4, rtol=3e-3)
++
++    def test_interpreter_alpha_sweep(self):
++        if torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") != "1":
++            self.skipTest("interpreter-only check")
++        from adasplash_attn import _AdaSplashAttention  # noqa: WPS433
++
++        for alpha, n_iter in ((1.25, 3), (1.5, 3), (1.75, 5), (2.0, 5)):
++            with self.subTest(alpha=alpha, n_iter=n_iter):
++                torch.manual_seed(0)
++                q = torch.randn(1, 19, 2, 16, dtype=torch.float32, requires_grad=True)
++                k = torch.randn(1, 19, 1, 16, dtype=torch.float32, requires_grad=True)
++                v = torch.randn(1, 19, 1, 16, dtype=torch.float32, requires_grad=True)
++                out = _AdaSplashAttention.apply(q, k, v, alpha, n_iter, 5)
++                grad_out = torch.randn_like(out)
++                dq, dk, dv = torch.autograd.grad(out, (q, k, v), grad_out)
++
++                qr = q.detach().clone().requires_grad_(True)
++                kr = k.detach().clone().requires_grad_(True)
++                vr = v.detach().clone().requires_grad_(True)
++                out_ref = reference_entmax_attention(
++                    qr, kr, vr, alpha=alpha, n_iter=12,
++                    window_left=5, query_chunk_size=0,
++                )
++                dqr, dkr, dvr = torch.autograd.grad(out_ref, (qr, kr, vr), grad_out)
++
++                torch.testing.assert_close(out, out_ref, atol=1e-5, rtol=1e-4)
++                torch.testing.assert_close(dq, dqr, atol=2e-5, rtol=2e-4)
++                torch.testing.assert_close(dk, dkr, atol=2e-5, rtol=2e-4)
++                torch.testing.assert_close(dv, dvr, atol=2e-5, rtol=2e-4)
++
++    def test_interpreter_kernel_is_causal(self):
++        if torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") != "1":
++            self.skipTest("interpreter-only check")
++        from adasplash_attn import _AdaSplashAttention  # noqa: WPS433
++
++        torch.manual_seed(0)
++        q = torch.randn(1, 70, 2, 16)
++        k = torch.randn(1, 70, 1, 16)
++        v = torch.randn(1, 70, 1, 16)
++        k2, v2 = k.clone(), v.clone()
++        k2[:, 40:] = torch.randn_like(k2[:, 40:])
++        v2[:, 40:] = torch.randn_like(v2[:, 40:])
++        with torch.no_grad():
++            out1 = _AdaSplashAttention.apply(q, k, v, 1.5, 3, -1)
++            out2 = _AdaSplashAttention.apply(q, k2, v2, 1.5, 3, -1)
++        self.assertEqual((out1[:, :40] - out2[:, :40]).abs().max().item(), 0.0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/train.py b/train.py
+index 05c24f6..4ee1bfa 100644
+--- a/train.py
++++ b/train.py
+@@ -193,6 +193,24 @@ def parse_args():
+     p.add_argument("--log-interval", type=int, default=10)
+ 
+     p.add_argument("--attn", choices=["auto", "flash", "sdpa"], default="auto")
++    p.add_argument(
++        "--attn-type",
++        choices=["softmax_sink", "adasplash"],
++        default="softmax_sink",
++        help="Attention activation: baseline softmax+sink or alpha-entmax (AdaSplash)",
++    )
++    p.add_argument(
++        "--entmax-alpha", type=float, default=1.5,
++        help="alpha-entmax sparsity parameter in (1.0, 2.0]; used with --attn-type adasplash",
++    )
++    p.add_argument(
++        "--entmax-n-iter", type=int, default=3,
++        help="Halley-bisection iterations; alpha > 1.5 requires at least 5",
++    )
++    p.add_argument(
++        "--adasplash-global-only", action="store_true",
++        help="Use alpha-entmax only on global layers; keep softmax+sink on local layers",
++    )
+     p.add_argument(
+         "--loss-backend",
+         choices=["auto", "torch", "liger", "chunked"],
+@@ -503,6 +521,13 @@ def main():
+     decay_tokens = int(meta["decay_tokens"] if args.decay_tokens is None else args.decay_tokens)
+ 
+     prepared_files = meta.get("files", {})
++    if args.entmax_n_iter < 1:
++        raise ValueError("--entmax-n-iter must be >= 1")
++    if args.attn_type == "adasplash" and not (1.0 < args.entmax_alpha <= 2.0):
++        raise ValueError("--entmax-alpha must be in (1.0, 2.0]")
++    if args.attn_type == "adasplash" and args.entmax_alpha > 1.5 and args.entmax_n_iter < 5:
++        raise ValueError("--entmax-alpha > 1.5 requires --entmax-n-iter >= 5")
++
+     ckpt = None
+     if args.resume is not None:
+         # Check optimizer format before constructing the model.
+@@ -512,8 +537,28 @@ def main():
+         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
+         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
+             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
++        # The architecture is stored in the checkpoint. Reject contradictory
++        # CLI flags instead of silently ignoring them.
++        for key, requested in (
++            ("attn_type", args.attn_type),
++            ("entmax_alpha", args.entmax_alpha),
++            ("entmax_n_iter", args.entmax_n_iter),
++            ("adasplash_global_only", args.adasplash_global_only),
++        ):
++            if getattr(cfg, key) != requested:
++                raise ValueError(
++                    f"Resume attention-config mismatch for {key}: "
++                    f"checkpoint={getattr(cfg, key)!r}, requested={requested!r}"
++                )
+     else:
+-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
++        cfg = MiniPLEConfig(
++            vocab_size=vocab_size,
++            max_seq_len=args.seq_len,
++            attn_type=args.attn_type,
++            entmax_alpha=args.entmax_alpha,
++            entmax_n_iter=args.entmax_n_iter,
++            adasplash_global_only=args.adasplash_global_only,
++        )
+     cfg.attn_backend = args.attn
+     cfg.loss_backend = args.loss_backend
+     cfg.gradient_checkpointing = args.grad_checkpointing
+@@ -527,7 +572,18 @@ def main():
+     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
+     print(f"attention layout: {cfg.attention_pattern}")
+     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
+-    print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")
++    print(
++        f"attention activation: {cfg.attn_type}"
++        + (f" (alpha={cfg.entmax_alpha}, n_iter={cfg.entmax_n_iter}, "
++           f"global_only={cfg.adasplash_global_only})"
++           if cfg.attn_type == "adasplash" else "")
++    )
++    sink_params = sum(
++        block.attn.sink_logits.numel()
++        for block in raw_model.blocks
++        if block.attn.sink_logits is not None
++    )
++    print(f"learned attention sinks: {sink_params} logits")
+ 
+     optimizer = make_optimizer(raw_model, args, device)
+     scaler = torch.amp.GradScaler(
+@@ -647,6 +703,10 @@ def main():
+         "decay_data": "l3_mix",
+         "decay_required_tokens": required_tokens,
+         "dtype": str(dtype),
++        "attn_type": cfg.attn_type,
++        "entmax_alpha": cfg.entmax_alpha,
++        "entmax_n_iter": cfg.entmax_n_iter,
++        "adasplash_global_only": cfg.adasplash_global_only,
+     }
+ 
+     print(f"effective tokens/update: {tokens_per_step:,}")
+@@ -734,6 +794,20 @@ def main():
+                     f"Resume peak-LR mismatch: checkpoint={ckpt_lr}, current={schedule['lr']}. "
+                     "Keep --lr unchanged when resuming/branching."
+                 )
++            # Checkpoints without these keys predate the AdaSplash option; fall
++            # back to the checkpoint's model_config (already validated above).
++            for key in (
++                "attn_type",
++                "entmax_alpha",
++                "entmax_n_iter",
++                "adasplash_global_only",
++            ):
++                previous = ckpt_schedule.get(key, getattr(cfg, key))
++                if previous != schedule[key]:
++                    raise ValueError(
++                        f"Resume attention-config mismatch for {key}: "
++                        f"checkpoint={previous!r}, current={schedule[key]!r}"
++                    )
+         start_step = int(ckpt["step"]) + 1
+         restore_loader_states(
+             ckpt.get("loader_states", {}),

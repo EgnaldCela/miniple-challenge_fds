@@ -1,0 +1,215 @@
+diff --git a/model.py b/model.py
+index 4e1fcc0..33a08c1 100644
+--- a/model.py
++++ b/model.py
+@@ -34,7 +34,7 @@ class MiniPLEConfig:
+ 
+     n_layers: int = 18
+     d_model: int = 640
+-    d_ff: int = 3_072
++    d_ff: int = 3_008
+ 
+     n_heads: int = 8
+     n_kv_heads: int = 2
+@@ -306,6 +306,9 @@ class MiniPLE(nn.Module):
+             ]
+         )
+         self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
++        self.mtp_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
++        self.mtp_proj = nn.Linear(cfg.d_model * 2, cfg.d_model, bias=False)
++        self.mtp_out_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
+ 
+         # Shared local-causal mask for the portable SDPA fallback only.
+         idx = torch.arange(cfg.max_seq_len)
+@@ -333,6 +336,7 @@ class MiniPLE(nn.Module):
+         for block in self.blocks:
+             nn.init.zeros_(block.attn.out_proj.weight)
+             nn.init.zeros_(block.mlp.fc2.weight)
++        nn.init.zeros_(self.mtp_proj.weight)
+ 
+     def num_parameters(self) -> int:
+         return sum(p.numel() for p in self.parameters() if p.requires_grad)
+@@ -498,26 +502,37 @@ class MiniPLE(nn.Module):
+ 
+         loss = None
+         if targets is not None:
+-            flat_h = hidden.reshape(-1, self.cfg.d_model)
+-            if sampled_candidates is not None:
+-                if sampled_targets is None:
+-                    raise ValueError("sampled_targets is required with sampled_candidates")
+-                if sampled_candidates.ndim != 1:
+-                    raise ValueError("sampled_candidates must be a 1-D tensor")
+-                flat_y = sampled_targets.reshape(-1)
+-                if flat_y.numel() != flat_h.size(0):
+-                    raise ValueError("sampled_targets must have one label per hidden row")
+-                # Gather candidate rows from the tied input/output embedding.
+-                # Keep the temporary small while gradients scatter to FP32 weights.
+-                sampled_weight = self.token_embedding.weight.index_select(
+-                    0, sampled_candidates
+-                )
+-                if hidden.dtype in {torch.float16, torch.bfloat16}:
+-                    sampled_weight = sampled_weight.to(dtype=hidden.dtype)
+-                loss = self._linear_ce(flat_h, flat_y, weight=sampled_weight)
+-            else:
++            d = self.cfg.d_model
++
++            if not self.training or not torch.is_grad_enabled():
++                flat_h = hidden.reshape(-1, d)
+                 flat_y = targets.reshape(-1)
+                 loss = self._linear_ce(flat_h, flat_y)
++                if not return_logits:
++                    return loss
++
++            token_emb = self._cast_embedding_activation(self.token_embedding(input_ids))
++            
++          
++            h_trunk_aligned = hidden[:, :-1]
++            next_emb_aligned = token_emb[:, 1:]
++            
++         
++            mtp_input = torch.cat([self.mtp_norm(h_trunk_aligned), next_emb_aligned], dim=-1)
++            h_mtp = self.mtp_out_norm(self.mtp_proj(mtp_input))
++            
++            h_ntp_soft = h_trunk_aligned + 0.3 * (h_mtp.detach() - h_mtp)
++            
++            y_ntp = targets[:, :-1].reshape(-1)
++            y_mtp = targets[:, 1:].reshape(-1)
++            
++            flat_h_ntp = h_ntp_soft.reshape(-1, d)
++            flat_h_mtp = h_mtp.reshape(-1, d)
++            loss_ntp = self._linear_ce(flat_h_ntp, y_ntp)
++            loss_mtp = self._linear_ce(flat_h_mtp, y_mtp)
++            
++            loss = loss_ntp + 0.3 * loss_mtp
++            
+             if not return_logits:
+                 return loss
+ 
+diff --git a/muon.py b/muon.py
+index 732efd0..ac0b957 100644
+--- a/muon.py
++++ b/muon.py
+@@ -9,6 +9,10 @@ from __future__ import annotations
+ import math
+ 
+ import torch
++import torch._dynamo
++
++torch._dynamo.config.recompile_limit = 64
++torch._dynamo.config.accumulated_recompile_limit = 512
+ from torch import nn
+ 
+ 
+diff --git a/run_soft_mtp.sbatch b/run_soft_mtp.sbatch
+new file mode 100644
+index 0000000..62f5b8a
+--- /dev/null
++++ b/run_soft_mtp.sbatch
+@@ -0,0 +1,94 @@
++#!/bin/bash
++#SBATCH --job-name=soft-mtp
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=24:00:00
++
++set -euo pipefail
++
++ROOT=/leonardo_work/IscrC_TBSP/egnald
++SCRATCH=/leonardo_scratch/fast/IscrC_TBSP/egnald
++
++cd "$SCRATCH/miniple-soft-mtp"
++
++PYTHON="$ROOT/miniple-looped-review/.venv/bin/python"
++DATA="$ROOT/miniple-looped-review/data/ultrafineweb_3b"
++OUT="$SCRATCH/soft-mtp-results/full_3b"
++
++export OMP_NUM_THREADS=4
++export TORCHINDUCTOR_COMPILE_THREADS=4
++export PYTHONUNBUFFERED=1
++export TORCHINDUCTOR_CACHE_DIR="$SCRATCH/soft-mtp-results/cache"
++export TRITON_CACHE_DIR="$SCRATCH/soft-mtp-results/triton"
++
++nvidia-smi
++
++echo "===== GPU SANITY TEST ====="
++
++"$PYTHON" -u - <<'PY'
++import torch
++from model import MiniPLE, MiniPLEConfig
++
++cfg = MiniPLEConfig(
++    attn_backend="flash",
++    loss_backend="liger",
++    gradient_checkpointing=True,
++)
++
++model = MiniPLE(cfg).cuda().train()
++assert model.num_parameters() <= 146496016
++
++x = torch.randint(0, cfg.vocab_size, (20, 2048), device="cuda")
++y = torch.randint(0, cfg.vocab_size, (20, 2048), device="cuda")
++
++with torch.autocast("cuda", dtype=torch.bfloat16):
++    loss = model(x, targets=y, return_logits=False)
++
++assert torch.isfinite(loss).item()
++loss.backward()
++
++for p in model.parameters():
++    if p.grad is not None:
++        assert torch.isfinite(p.grad).all().item()
++
++print("Loss:", loss.item())
++print("Peak GPU GiB:", torch.cuda.max_memory_allocated()/2**30)
++print("SANITY TEST PASSED")
++PY
++
++echo "===== FULL TRAINING ====="
++
++"$PYTHON" -u train.py \
++    --data-dir "$DATA" \
++    --out-dir "$OUT" \
++    --stage1-tokens 2100000000 \
++    --decay-tokens 900000000 \
++    --mix-start-tokens 1500000000 \
++    --micro-batch 20 \
++    --grad-accum 4 \
++    --seq-len 2048 \
++    --lr 7.5e-4 \
++    --muon-lr 1e-3 \
++    --weight-decay 0.2 \
++    --grad-clip 0.2 \
++    --warmup-tokens 10000000 \
++    --attn flash \
++    --loss-backend liger \
++    --dtype bf16 \
++    --device cuda \
++    --sampled-softmax off \
++    --grad-checkpointing \
++    --compile \
++    --compile-mode max-autotune-no-cudagraphs \
++    --log-interval 10 \
++    --eval-interval 250 \
++    --eval-sequences 128 \
++    --save-interval 1000 \
++    --seed 1337
++
++echo "TRAINING COMPLETE"
+diff --git a/train.py b/train.py
+index 05c24f6..a334c3b 100644
+--- a/train.py
++++ b/train.py
+@@ -201,7 +201,7 @@ def parse_args():
+     p.add_argument(
+         "--sampled-softmax",
+         choices=["pr360", "off"],
+-        default="pr360",
++        default="off",
+         help="Training-only shared-negative sampled softmax; validation always uses full vocabulary",
+     )
+     p.add_argument(

@@ -1,0 +1,293 @@
+diff --git a/model.py b/model.py
+index 4e1fcc0..b3aa2bb 100644
+--- a/model.py
++++ b/model.py
+@@ -35,6 +35,9 @@ class MiniPLEConfig:
+     n_layers: int = 18
+     d_model: int = 640
+     d_ff: int = 3_072
++    # "relu2" is the baseline block. "swiglu" uses separate gate/up/down
++    # projections; d_ff is then the width of each input projection.
++    ffn_type: str = "relu2"
+ 
+     n_heads: int = 8
+     n_kv_heads: int = 2
+@@ -84,6 +87,8 @@ class MiniPLEConfig:
+                      "ple_dim", "ce_chunk_size"):
+             if getattr(self, name) <= 0:
+                 raise ValueError(f"{name} must be positive")
++        if self.ffn_type not in {"relu2", "swiglu"}:
++            raise ValueError("ffn_type must be one of: relu2, swiglu")
+         if self.n_heads * self.head_dim > self.d_model:
+             raise ValueError("attention inner width must not exceed d_model in this repo")
+         if self.n_heads % self.n_kv_heads != 0:
+@@ -236,6 +241,25 @@ class ReLU2MLP(nn.Module):
+         return self.fc2(h)
+ 
+ 
++class SwiGLUMLP(nn.Module):
++    """Gated SiLU feed-forward block: (SiLU(x W_gate) * x W_up) W_down.
++
++    The gate and up projections stay separate so Muon orthogonalizes each
++    matrix independently instead of treating a fused projection as one update.
++    """
++
++    def __init__(self, cfg: MiniPLEConfig):
++        super().__init__()
++        self.norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
++        self.gate_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
++        self.up_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
++        self.down_proj = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        h = self.norm(x)
++        return self.down_proj(F.silu(self.gate_proj(h)) * self.up_proj(h))
++
++
+ class PLEInjection(nn.Module):
+     """Gemma-4-inspired gated injection of a layer-specific token embedding."""
+ 
+@@ -257,7 +281,7 @@ class MiniPLEBlock(nn.Module):
+     def __init__(self, cfg: MiniPLEConfig, is_local: bool):
+         super().__init__()
+         self.attn = GQAAttention(cfg, is_local=is_local)
+-        self.mlp = ReLU2MLP(cfg)
++        self.mlp = SwiGLUMLP(cfg) if cfg.ffn_type == "swiglu" else ReLU2MLP(cfg)
+         self.ple = PLEInjection(cfg)
+ 
+     def forward(
+@@ -282,6 +306,8 @@ class MiniPLE(nn.Module):
+     Local layers use RoPE; global layers default to NoPE.
+     Every attention head has a learned zero-value softmax sink.
+     The output head is tied to the token embedding.
++    The feed-forward block defaults to ReLU2; cfg.ffn_type="swiglu" selects
++    the gated SiLU variant (use d_ff=2048 to keep the baseline parameter count).
+     """
+ 
+     def __init__(self, cfg: Optional[MiniPLEConfig] = None):
+@@ -332,7 +358,10 @@ class MiniPLE(nn.Module):
+         # Residual branches start as identity paths, as in the speedrun-inspired recipe.
+         for block in self.blocks:
+             nn.init.zeros_(block.attn.out_proj.weight)
+-            nn.init.zeros_(block.mlp.fc2.weight)
++            if isinstance(block.mlp, SwiGLUMLP):
++                nn.init.zeros_(block.mlp.down_proj.weight)
++            else:
++                nn.init.zeros_(block.mlp.fc2.weight)
+ 
+     def num_parameters(self) -> int:
+         return sum(p.numel() for p in self.parameters() if p.requires_grad)
+diff --git a/scripts/check_starter.py b/scripts/check_starter.py
+index 24f8ea7..10e3572 100644
+--- a/scripts/check_starter.py
++++ b/scripts/check_starter.py
+@@ -71,7 +71,7 @@ def main():
+             file.chmod(0o755)
+         env = dict(os.environ)
+         for key in ("PYTHON", "OUT_DIR", "DATA_DIR", "STAGE1_TOKENS", "DECAY_TOKENS",
+-                    "MIX_START_TOKENS", "WARMUP_TOKENS", "GPU_ID"):
++                    "MIX_START_TOKENS", "WARMUP_TOKENS", "FFN_TYPE", "D_FF", "GPU_ID"):
+             env.pop(key, None)
+         log = root / "calls.jsonl"
+         gpu_log = root / "gpu_calls.log"
+diff --git a/scripts/train.sh b/scripts/train.sh
+index f0a215a..bc14ca5 100644
+--- a/scripts/train.sh
++++ b/scripts/train.sh
+@@ -10,6 +10,15 @@ stage1_tokens="${STAGE1_TOKENS:-2100000000}"
+ decay_tokens="${DECAY_TOKENS:-900000000}"
+ mix_start_tokens="${MIX_START_TOKENS:-1500000000}"
+ warmup_tokens="${WARMUP_TOKENS:-10000000}"
++# Optional architecture override. Both must be set together for SwiGLU:
++#   FFN_TYPE=swiglu D_FF=2048 -> iso-parameter 146,496,016-parameter model.
++ffn_options=()
++if [[ -n "${FFN_TYPE:-}" ]]; then
++  ffn_options+=(--ffn-type "$FFN_TYPE")
++fi
++if [[ -n "${D_FF:-}" ]]; then
++  ffn_options+=(--d-ff "$D_FF")
++fi
+ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+ export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-4}"
+ export PYTHONUNBUFFERED=1
+@@ -68,5 +77,5 @@ printf '%s\n' training >"$out_dir/status"
+   --sampled-softmax pr360 --full-softmax-at-decay \
+   --compile --compile-mode max-autotune-no-cudagraphs \
+   --log-interval 10 --eval-interval 250 --eval-sequences 128 --save-interval 1000 --seed 1337 \
+-  "$@" 2>&1 | tee -a "$out_dir/train.log"
++  "${ffn_options[@]}" "$@" 2>&1 | tee -a "$out_dir/train.log"
+ printf '%s\n' complete >"$out_dir/status"
+diff --git a/scripts/train_swiglu_full_3b.sbatch b/scripts/train_swiglu_full_3b.sbatch
+new file mode 100644
+index 0000000..f7903ca
+--- /dev/null
++++ b/scripts/train_swiglu_full_3b.sbatch
+@@ -0,0 +1,71 @@
++#!/bin/bash
++#SBATCH --job-name=miniple-swiglu-3b
++#SBATCH --account=IscrC_TBSP
++#SBATCH --partition=boost_usr_prod
++#SBATCH --nodes=1
++#SBATCH --ntasks=1
++#SBATCH --cpus-per-task=8
++#SBATCH --gres=gpu:1
++#SBATCH --mem=64G
++#SBATCH --time=12:00:00
++#SBATCH --output=swiglu-full-%j.log
++
++set -euo pipefail
++
++cd /leonardo_work/IscrC_TBSP/egnald/miniple-swiglu-pilot
++
++export OMP_NUM_THREADS=8
++export TORCHINDUCTOR_COMPILE_THREADS=8
++export PYTHONUNBUFFERED=1
++
++out_dir="/leonardo_scratch/fast/IscrC_TBSP/egnald/miniple-swiglu/full_3b_seed1337"
++
++# Never overwrite an earlier experiment.
++if [[ -e "$out_dir" ]]; then
++    echo "ERROR: Output directory already exists: $out_dir"
++    exit 1
++fi
++
++mkdir -p "$out_dir"
++
++# Save reproducibility information.
++git rev-parse HEAD > "$out_dir/commit.txt"
++git status --short > "$out_dir/git_status.txt"
++git diff --binary > "$out_dir/worktree.patch"
++cp scripts/train_swiglu_full_3b.sbatch "$out_dir/"
++
++echo "Starting full 3B-token SwiGLU training."
++
++.venv/bin/python -u train.py \
++  --data-dir data/ultrafineweb_3b \
++  --out-dir "$out_dir" \
++  --stage1-tokens 2100000000 \
++  --decay-tokens 900000000 \
++  --mix-start-tokens 1500000000 \
++  --micro-batch 20 \
++  --grad-accum 4 \
++  --seq-len 2048 \
++  --ffn-type swiglu \
++  --d-ff 2048 \
++  --lr 7.5e-4 \
++  --muon-lr 1e-3 \
++  --muon-momentum 0.95 \
++  --muon-ns-steps 5 \
++  --weight-decay 0.2 \
++  --grad-clip 0.2 \
++  --warmup-tokens 10000000 \
++  --attn flash \
++  --loss-backend liger \
++  --dtype bf16 \
++  --device cuda \
++  --sampled-softmax pr360 \
++  --full-softmax-at-decay \
++  --compile \
++  --compile-mode max-autotune-no-cudagraphs \
++  --log-interval 100 \
++  --eval-interval 250 \
++  --eval-sequences 128 \
++  --save-interval 1000 \
++  --seed 1337
++
++echo "FULL SWIGLU TRAINING COMPLETE"
+diff --git a/train.py b/train.py
+index 05c24f6..a10d6d5 100644
+--- a/train.py
++++ b/train.py
+@@ -216,11 +216,26 @@ def parse_args():
+     )
+     p.add_argument("--grad-checkpointing", action="store_true")
+     p.add_argument("--ce-chunk-size", type=int, default=2048)
++    p.add_argument(
++        "--ffn-type",
++        choices=["relu2", "swiglu"],
++        default=None,
++        help="Feed-forward block (default relu2). On resume, an explicit value must "
++             "match the checkpoint.",
++    )
++    p.add_argument(
++        "--d-ff",
++        type=int,
++        default=None,
++        help="FFN hidden width; for swiglu this is the width of each input projection. "
++             "Use --d-ff 2048 with swiglu for the iso-parameter 146,496,016-parameter swap.",
++    )
+     p.add_argument("--device", default="auto", help="auto, cuda, mps, cpu, cuda:0, ...")
+     p.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
+ 
+     p.add_argument("--seed", type=int, default=1337)
+     p.add_argument("--resume", type=Path, default=None)
++    p.add_argument("--pilot-steps", type=int, default=None, help="Stop after N cumulative updates, preserving the full schedule")
+     return p.parse_args()
+ 
+ 
+@@ -510,10 +525,29 @@ def main():
+         if ckpt.get("optimizer", {}).get("muon_version") != 1:
+             raise ValueError("Resume requires a MuonAdamW v1 checkpoint")
+         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
++        if args.ffn_type is not None and cfg.ffn_type != args.ffn_type:
++            raise ValueError(
++                f"Resume FFN type mismatch: checkpoint={cfg.ffn_type}, "
++                f"--ffn-type={args.ffn_type}"
++            )
++        if args.d_ff is not None and cfg.d_ff != args.d_ff:
++            raise ValueError(
++                f"Resume FFN width mismatch: checkpoint={cfg.d_ff}, --d-ff={args.d_ff}"
++            )
+         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
+             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
+     else:
+         cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
++        if args.ffn_type == "swiglu" and args.d_ff is None:
++            raise ValueError(
++                "--ffn-type swiglu requires --d-ff; use 2048 for the iso-parameter "
++                "146,496,016-parameter model (baseline ReLU2 uses d_ff=3072)."
++            )
++        if args.ffn_type is not None:
++            cfg.ffn_type = args.ffn_type
++        if args.d_ff is not None:
++            cfg.d_ff = args.d_ff
++        cfg.validate()
+     cfg.attn_backend = args.attn
+     cfg.loss_backend = args.loss_backend
+     cfg.gradient_checkpointing = args.grad_checkpointing
+@@ -525,6 +559,7 @@ def main():
+         f"({raw_model.num_parameters()/1e6:.3f}M)"
+     )
+     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
++    print(f"feed-forward: {cfg.ffn_type}; d_ff={cfg.d_ff}")
+     print(f"attention layout: {cfg.attention_pattern}")
+     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
+     print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")
+@@ -777,7 +812,11 @@ def main():
+                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+                 model_config=asdict(cfg), schedule=schedule)
+ 
+-    for step in range(start_step, total_steps):
++    stop_step = total_steps if args.pilot_steps is None else args.pilot_steps
++    if not start_step < stop_step <= total_steps:
++        raise ValueError("Invalid pilot stopping point or resume step")
++
++    for step in range(start_step, stop_step):
+         lr_stage = "stable" if step < stage1_steps else "decay"
+         if step < mix_start_steps:
+             data_stage = "L2"
+@@ -930,6 +969,14 @@ def main():
+             )
+             save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+ 
++    if args.pilot_steps is not None:
++        states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
++        pilot_path = args.out_dir / "pilot_last.pt"
++        save_checkpoint(pilot_path, raw_model, optimizer, stop_step - 1, states, args, schedule, scaler)
++        print(f"PILOT COMPLETE: {stop_step} updates; saved {pilot_path}")
++        log_metrics(args.out_dir, "pilot_complete", step=stop_step, tokens=stop_step * tokens_per_step, checkpoint=str(pilot_path))
++        return
++
+     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
+     final_path = args.out_dir / "final_l3_mix.pt"
+     save_checkpoint(final_path, raw_model, optimizer, total_steps - 1, states, args, schedule, scaler)
