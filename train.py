@@ -176,6 +176,12 @@ def parse_args():
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.95)
     p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--loop-start", type=int, default=6,
+                   help="0-based inclusive start of the repeated stack")
+    p.add_argument("--loop-end", type=int, default=12,
+                   help="0-based exclusive end of the repeated stack")
+    p.add_argument("--loop-repeats", type=int, default=1,
+                   help="total traversals of the middle stack; 1 = no loop")
 
     p.add_argument("--eval-interval", type=int, default=250)
     p.add_argument(
@@ -219,8 +225,20 @@ def parse_args():
     p.add_argument("--device", default="auto", help="auto, cuda, mps, cpu, cuda:0, ...")
     p.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
 
+    p.add_argument("--n-layers", type=int, default=None)
+    p.add_argument("--ple-dim", type=int, default=None)
+    p.add_argument("--d-ff", type=int, default=None)
+    p.add_argument("--attention-pattern", type=str, default=None)
+
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--resume", type=Path, default=None)
+    p.add_argument(
+        "--allow-softmax-cooldown-ablation",
+        action="store_true",
+        help="Permit disabling forced full softmax only at the cooldown boundary",
+    )
+    p.add_argument("--pilot-steps", type=int, default=0,
+                   help="Engineering pilot only: stop after N updates; 0 = full training")
     return p.parse_args()
 
 
@@ -478,6 +496,8 @@ def main():
                  "log_interval", "ce_chunk_size"):
         if getattr(args, name) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    if args.pilot_steps < 0:
+        raise ValueError("--pilot-steps must be nonnegative")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     random.seed(args.seed)
@@ -510,10 +530,26 @@ def main():
         if ckpt.get("optimizer", {}).get("muon_version") != 1:
             raise ValueError("Resume requires a MuonAdamW v1 checkpoint")
         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
+        for attr in ("n_layers", "ple_dim", "d_ff", "attention_pattern"):
+            requested = getattr(args, attr)
+            if requested is not None and requested != getattr(cfg, attr):
+                raise ValueError(
+                    f"Resume architecture mismatch: {attr}"
+                )
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
+        if (cfg.loop_start, cfg.loop_end, cfg.loop_repeats) != (
+                args.loop_start, args.loop_end, args.loop_repeats):
+            raise ValueError("Resume looping configuration mismatch")
     else:
-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
+        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len,
+                            loop_start=args.loop_start, loop_end=args.loop_end,
+                            loop_repeats=args.loop_repeats)
+        for attr in ("n_layers", "ple_dim", "d_ff", "attention_pattern"):
+            requested = getattr(args, attr)
+            if requested is not None:
+                setattr(cfg, attr, requested)
+        cfg.validate()
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
@@ -526,6 +562,9 @@ def main():
     )
     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
     print(f"attention layout: {cfg.attention_pattern}")
+    print(f"execution plan: {len(raw_model.execution_plan)} block calls "
+          f"on {cfg.n_layers} unique blocks; middle [{cfg.loop_start}, {cfg.loop_end}) "
+          f"repeated {cfg.loop_repeats} time(s)")
     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
     print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")
 
@@ -700,9 +739,28 @@ def main():
                 )
             if ckpt_schedule.get("sampled_softmax", "off") != args.sampled_softmax:
                 raise ValueError("Resume sampled-softmax mode mismatch; keep the loss schedule unchanged")
+            if args.allow_softmax_cooldown_ablation:
+                valid_ablation = (
+                    sampled_builder is not None
+                    and ckpt_schedule.get("full_softmax_at_decay", True) is True
+                    and args.full_softmax_at_decay is False
+                    and int(ckpt["step"]) + 1 == stage1_steps
+                )
+                if not valid_ablation:
+                    raise ValueError(
+                        "Softmax cooldown ablation is permitted only when "
+                        "branching from the original full-softmax schedule "
+                        "at the exact stage-1 boundary"
+                    )
+                print("A14: intentionally delaying full-softmax cooldown transition")
+
             if (sampled_builder is not None
-                    and ckpt_schedule.get("full_softmax_at_decay", True) != args.full_softmax_at_decay):
-                raise ValueError("Resume full-softmax-at-decay mismatch; keep the loss schedule unchanged")
+                    and ckpt_schedule.get("full_softmax_at_decay", True) != args.full_softmax_at_decay
+                    and not args.allow_softmax_cooldown_ablation):
+                raise ValueError(
+                    "Resume full-softmax-at-decay mismatch; "
+                    "keep the loss schedule unchanged"
+                )
             if (ckpt_schedule.get("data_mix_patterns") != schedule["data_mix_patterns"]
                     and int(ckpt["step"]) + 1 > mix_start_steps):
                 raise ValueError("Cannot change the data-mixture schedule after the mix has started")
@@ -777,7 +835,11 @@ def main():
                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                 model_config=asdict(cfg), schedule=schedule)
 
-    for step in range(start_step, total_steps):
+    stop_step = (
+        min(total_steps, start_step + args.pilot_steps)
+        if args.pilot_steps else total_steps
+    )
+    for step in range(start_step, stop_step):
         lr_stage = "stable" if step < stage1_steps else "decay"
         if step < mix_start_steps:
             data_stage = "L2"
@@ -929,6 +991,25 @@ def main():
                 stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder
             )
             save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+
+    if args.pilot_steps:
+        states = all_loader_states(
+            stage1_loader, decay_l3_loader, decay_l2_loader,
+            val_loader, sampled_builder
+        )
+        pilot_path = args.out_dir / "pilot_last.pt"
+        save_checkpoint(
+            pilot_path, raw_model, optimizer, stop_step - 1,
+            states, args, schedule, scaler
+        )
+        log_metrics(
+            args.out_dir, "pilot_complete",
+            step=stop_step,
+            tokens=stop_step * tokens_per_step,
+            checkpoint=str(pilot_path)
+        )
+        print(f"PILOT COMPLETE: {stop_step} updates; saved {pilot_path}")
+        return
 
     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
     final_path = args.out_dir / "final_l3_mix.pt"
