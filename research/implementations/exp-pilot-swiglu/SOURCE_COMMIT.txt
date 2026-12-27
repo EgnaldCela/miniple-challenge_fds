@@ -1,0 +1,2 @@
+Branch: origin/exp/pilot-swiglu
+Commit: 16573cb961ff7f382f9d8c15dc9e7a29ccecfef9

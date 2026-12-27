@@ -1,0 +1,2 @@
+Branch: origin/exp/looped-lora
+Commit: 669bdfa5aa59b35795473e33c58a3fb209de186e
