@@ -34,7 +34,7 @@ class MiniPLEConfig:
 
     n_layers: int = 18
     d_model: int = 640
-    d_ff: int = 3_072
+    d_ff: int = 3_008
 
     n_heads: int = 8
     n_kv_heads: int = 2

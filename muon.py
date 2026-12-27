@@ -9,6 +9,10 @@ from __future__ import annotations
 import math
 
 import torch
+import torch._dynamo
+
+torch._dynamo.config.recompile_limit = 64
+torch._dynamo.config.accumulated_recompile_limit = 512
 from torch import nn
 
 
