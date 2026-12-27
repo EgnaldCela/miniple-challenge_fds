@@ -234,6 +234,13 @@ def parse_args():
     p.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
 
     p.add_argument("--seed", type=int, default=1337)
+    p.add_argument("--n-layers", type=int, default=None)
+    p.add_argument("--d-model", type=int, default=None)
+    p.add_argument("--n-heads", type=int, default=None)
+    p.add_argument("--n-kv-heads", type=int, default=None)
+    p.add_argument("--ple-dim", type=int, default=None)
+    p.add_argument("--attention-pattern", type=str, default=None)
+    p.add_argument("--pilot-steps", type=int, default=None)
     p.add_argument("--resume", type=Path, default=None)
     return p.parse_args()
 
@@ -533,6 +540,11 @@ def main():
             raise ValueError(
                 f"Resume FFN width mismatch: checkpoint={cfg.d_ff}, --d-ff={args.d_ff}"
             )
+        for field in ("n_layers", "d_model", "n_heads",
+                      "n_kv_heads", "ple_dim", "attention_pattern"):
+            value = getattr(args, field)
+            if value is not None and value != getattr(cfg, field):
+                raise ValueError(f"Resume architecture mismatch: {field}")
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
     else:
@@ -546,6 +558,11 @@ def main():
             cfg.ffn_type = args.ffn_type
         if args.d_ff is not None:
             cfg.d_ff = args.d_ff
+        for field in ("n_layers", "d_model", "n_heads",
+                      "n_kv_heads", "ple_dim", "attention_pattern"):
+            value = getattr(args, field)
+            if value is not None:
+                setattr(cfg, field, value)
         cfg.validate()
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
@@ -811,7 +828,13 @@ def main():
                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                 model_config=asdict(cfg), schedule=schedule)
 
-    for step in range(start_step, total_steps):
+    if args.pilot_steps is not None:
+        if not (start_step < args.pilot_steps < total_steps):
+            raise ValueError("Invalid pilot step count")
+
+    end_step = args.pilot_steps if args.pilot_steps is not None else total_steps
+
+    for step in range(start_step, end_step):
         lr_stage = "stable" if step < stage1_steps else "decay"
         if step < mix_start_steps:
             data_stage = "L2"
@@ -965,6 +988,21 @@ def main():
             save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
 
     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
+    if args.pilot_steps is not None:
+        pilot_path = args.out_dir / f"pilot_step_{args.pilot_steps}.pt"
+        save_checkpoint(
+            pilot_path, raw_model, optimizer, args.pilot_steps - 1,
+            states, args, schedule, scaler,
+        )
+        log_metrics(
+            args.out_dir, "pilot_complete",
+            step=args.pilot_steps,
+            tokens=args.pilot_steps * tokens_per_step,
+            checkpoint=str(pilot_path),
+        )
+        print(f"Saved pilot checkpoint: {pilot_path}")
+        return
+
     final_path = args.out_dir / "final_l3_mix.pt"
     save_checkpoint(final_path, raw_model, optimizer, total_steps - 1, states, args, schedule, scaler)
     print(f"saved {final_path}")
