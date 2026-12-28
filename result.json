@@ -1,0 +1,320 @@
+{
+  "schema_version": 1,
+  "status": "draft_pending_checkpoint_and_evaluation_verification",
+  "track": "A",
+  "run_name": "PLE32 depth + middle-stack looping + delayed full-softmax transition (seed 1337)",
+  "hypothesis": "Reallocate PLE capacity to depth and reuse middle blocks to improve full-vocabulary next-token validation CE at fixed token budget, using the selected optimization recipe.",
+  "code_revision_or_patch": {
+    "cooldown": "278c317fef8b2506d3f330c8a77c0a0180de206c",
+    "stage1": "5d601bd1b3f1cac278470dee7459c6eafaa96aea",
+    "revision_status": "Git branch commits; verify actual launch commit from recovered job metadata."
+  },
+  "command": "sbatch scripts/train_a14_cooldown_sampled.sbatch (requires the original stage-one checkpoint); README.md documents the continuous scratch recipe.",
+  "seed": 1337,
+  "starting_condition": "Random initialization of the 23-layer looped model; continue its own stage-one checkpoint at 2,099,937,280 training tokens. No external pretrained weights.",
+  "base_checkpoint_sha256": null,
+  "inherited_training_tokens": 0,
+  "parameters": {
+    "unique_total_during_training": 152064152,
+    "trainable": 152064152,
+    "active_per_token": 152064152,
+    "auxiliary": 0,
+    "deployed": 152064152,
+    "definition": "Analytically counted from source and logged configuration; tied/shared storage counted once. Active dense model inventory includes embedding tables; actual lookup and sampled output row access is sparse; no expert routing."
+  },
+  "model_config": {
+    "architecture_version": 2,
+    "vocab_size": 32768,
+    "max_seq_len": 2048,
+    "n_layers": 23,
+    "d_model": 640,
+    "d_ff": 2944,
+    "n_heads": 8,
+    "n_kv_heads": 2,
+    "head_dim": 64,
+    "local_window": 256,
+    "attention_pattern": "GGLLLGLLLGLLLGLLLGLLLLL",
+    "global_nope": true,
+    "ple_dim": 32,
+    "dropout": 0,
+    "rope_base": 10000,
+    "rms_eps": 0.000001,
+    "attn_backend": "flash",
+    "loss_backend": "liger",
+    "ce_chunk_size": 2048,
+    "gradient_checkpointing": true,
+    "loop_start": 8,
+    "loop_end": 14,
+    "loop_repeats": 2
+  },
+  "data": {
+    "manifest": "baselines/validation/manifest.json (frozen reference); reconstructed training-stream SHA256 manifest pending",
+    "data_fingerprint": "fa8e5650b88e23082ed2a4e43d74e29b6fb923cbce3fc48f92b428721f5e7680",
+    "tokenizer_sha256": "78025606dd6a505cd74f4b187866bf5540ee83239131aa2f1ddefdfd2e104272",
+    "validation_sha256": "cd9b0e5cbf20e45922905d249a1dfe397d66abe886aa622d2632eaeb604e81a8",
+    "sources_and_revisions": [
+      {
+        "source": "openbmb/Ultra-FineWeb",
+        "revision": "02c85641e3d19a854be2e09139c25adaa9518063"
+      },
+      {
+        "source": "openbmb/Ultra-FineWeb-L3",
+        "revision": "bc3b1ba986fcaef6871b9790a413b16267c2de0f",
+        "configs": [
+          "Ultra-FineWeb-L3-en-QA-Synthetic",
+          "Ultra-FineWeb-L3-en-Multi-Style-Synthetic"
+        ]
+      }
+    ],
+    "source_revision_status": "Pinned preparation defaults; verify against actual prepared metadata.",
+    "mixture_by_token_count": {
+      "L2": 2399928320,
+      "L3_QA": 299991040,
+      "L3_style": 299991040
+    },
+    "nonpadding_token_exposures": 2999910400,
+    "replayed_tokens": null,
+    "auxiliary_prediction_events": 0,
+    "sft_unmasked_response_tokens": null
+  },
+  "training": {
+    "effective_batch_tokens": 163840,
+    "context_length": 2048,
+    "optimizer_and_schedule": {
+      "adamw_lr": 0.00075,
+      "muon_lr": 0.001,
+      "weight_decay": 0.2,
+      "grad_clip": 0.2,
+      "muon_momentum": 0.95,
+      "muon_ns_steps": 5,
+      "beta1": 0.9,
+      "beta2": 0.95,
+      "warmup_steps": 62,
+      "mix_start_steps": 9155,
+      "cooldown_start_steps": 12817,
+      "total_steps": 18310,
+      "sampled_softmax": "pr360",
+      "force_full_at_cooldown": false,
+      "observed_candidate_widths": [
+        {
+          "step": 1,
+          "tokens": 163840,
+          "candidate_min": 10240,
+          "candidate_max": 10240
+        },
+        {
+          "step": 10440,
+          "tokens": 1710489600,
+          "candidate_min": 14336,
+          "candidate_max": 14336
+        },
+        {
+          "step": 14840,
+          "tokens": 2431385600,
+          "candidate_min": 24576,
+          "candidate_max": 24576
+        },
+        {
+          "step": 17030,
+          "tokens": 2790195200,
+          "candidate_min": 32768,
+          "candidate_max": 32768
+        }
+      ]
+    },
+    "precision": "bf16",
+    "eval_grid_tokens": 40960000,
+    "all_attempts_gpu_hours": null
+  },
+  "evaluation": {
+    "final_ce": 2.9518078044056892,
+    "final_perplexity": 19.140524795004545,
+    "measurement": "Trainer's full-vocabulary frozen validation, 128 sequences of 2048; standalone scorer confirmation pending.",
+    "target_ce": 3.0082439556717873,
+    "target_reached": true,
+    "preceding_evaluation": {
+      "time_unix": 1797441223.64527,
+      "event": "validation",
+      "step": 16500,
+      "tokens": 2703360000,
+      "loss": 3.0173357278108597,
+      "perplexity": 20.43676996823611,
+      "sequences": 128,
+      "full_vocabulary": true
+    },
+    "qualifying_evaluation": {
+      "time_unix": 1797441610.6450617,
+      "event": "validation",
+      "step": 16750,
+      "tokens": 2744320000,
+      "loss": 3.0060625448822975,
+      "perplexity": 20.207676255765588,
+      "sequences": 128,
+      "full_vocabulary": true,
+      "note": "Scheduled observed crossing only; Track A submission is exact-budget final checkpoint, no crossing checkpoint claimed."
+    },
+    "actual_evaluation_token_positions": [
+      40960000,
+      81920000,
+      122880000,
+      163840000,
+      204800000,
+      245760000,
+      286720000,
+      327680000,
+      368640000,
+      409600000,
+      450560000,
+      491520000,
+      532480000,
+      573440000,
+      614400000,
+      655360000,
+      696320000,
+      737280000,
+      778240000,
+      819200000,
+      860160000,
+      901120000,
+      942080000,
+      983040000,
+      1024000000,
+      1064960000,
+      1105920000,
+      1146880000,
+      1187840000,
+      1228800000,
+      1269760000,
+      1310720000,
+      1351680000,
+      1392640000,
+      1433600000,
+      1474560000,
+      1515520000,
+      1556480000,
+      1597440000,
+      1638400000,
+      1679360000,
+      1720320000,
+      1761280000,
+      1802240000,
+      1843200000,
+      1884160000,
+      1925120000,
+      1966080000,
+      2007040000,
+      2048000000,
+      2088960000,
+      2129920000,
+      2170880000,
+      2211840000,
+      2252800000,
+      2293760000,
+      2334720000,
+      2375680000,
+      2416640000,
+      2457600000,
+      2498560000,
+      2539520000,
+      2580480000,
+      2621440000,
+      2662400000,
+      2703360000,
+      2744320000,
+      2785280000,
+      2826240000,
+      2867200000,
+      2908160000,
+      2949120000,
+      2990080000,
+      2999910400
+    ],
+    "checkpoint_sha256": "a3d653b48c215c2cc3810487c88194046e2b330004c321c9e2bd817a04e48313",
+    "benchmark_outputs": [],
+    "task_specific_outputs": [],
+    "test_set_status": "Development-set only; instructor held-out test not available."
+  },
+  "control": {
+    "metrics": "experiments/baseline/metrics.jsonl",
+    "seed": 1337,
+    "hardware": "A100",
+    "final_ce": 3.0084682926535606,
+    "parameters": 146496016,
+    "tokens": 2999910400,
+    "data_fingerprint": "fa8e5650b88e23082ed2a4e43d74e29b6fb923cbce3fc48f92b428721f5e7680"
+  },
+  "replication": {
+    "runs": [
+      {
+        "seed": 1337,
+        "ce": 2.9518078044056892,
+        "perplexity": 19.140524795004545,
+        "checkpoint_sha256": "a3d653b48c215c2cc3810487c88194046e2b330004c321c9e2bd817a04e48313",
+        "metrics": "experiments/exp-ple32-cooldown-sampled/full_3b/metrics.jsonl",
+        "starting_condition": "Internal stage-one branch from scratch-trained candidate",
+        "tokens": 2999910400
+      },
+      {
+        "seed": 1338,
+        "ce": 2.9505797401070595,
+        "perplexity": 19.117033427254153,
+        "checkpoint_sha256": "8fedd6fd8f10f309a0e7523abd4d12d629b53f16db8029043e7d52b256588780",
+        "metrics": "experiments/multiseed/a14_seed_1338/metrics.jsonl",
+        "starting_condition": "Continuous random initialization",
+        "tokens": 2999910400
+      },
+      {
+        "seed": 1339,
+        "ce": 2.950171574950218,
+        "perplexity": 19.10923211252771,
+        "checkpoint_sha256": "57a17108b47460166842e16e90f39fa0301c8a729594c66a388f8f12fa0729aa",
+        "metrics": "experiments/multiseed/a14_seed_1339/metrics.jsonl",
+        "starting_condition": "Continuous random initialization",
+        "tokens": 2999910400
+      }
+    ],
+    "mean_ce": 2.950853039820989,
+    "sample_sd": 0.0008516638174557027,
+    "relative_mean_ce_reduction_percent": 1.915102544815359
+  },
+  "timing": {
+    "definition": "Observed metrics timestamp intervals; complete GPU accounting pending. Track A, no time-to-target claim.",
+    "process_to_target_seconds": null,
+    "training_start_to_target_seconds": null,
+    "compile_cache_policy": null,
+    "segments_and_interruptions": [
+      {
+        "phase": "stage 1",
+        "note": "Last logged update before branch is 12810; duration is a lower bound",
+        "observed_seconds": 19121.66007709503
+      },
+      {
+        "phase": "cooldown",
+        "observed_seconds": 9002.563350439072
+      }
+    ],
+    "preprocessing_seconds": null,
+    "peak_allocated_gib": null,
+    "peak_reserved_gib": null
+  },
+  "environment": {
+    "gpu_model_and_uuid": "NVIDIA A100-SXM-64GB; UUID pending",
+    "gpu_power_clock_policy": null,
+    "driver_cuda_pytorch": null,
+    "package_versions_file": null,
+    "cpu_ram_storage": null,
+    "compile_and_thread_settings": "max-autotune-no-cudagraphs; OMP_NUM_THREADS=4; TORCHINDUCTOR_COMPILE_THREADS=4; gradient checkpointing; FlashAttention; Liger"
+  },
+  "correctness_checks": [
+    "29 starter CPU regression tests passed",
+    "8 loop-specific CPU tests passed (explicit unroll, causal masking, distinct cache slots, shared gradients and unchanged parameter count under repeated execution)"
+  ],
+  "limitations": [
+    "Baseline replicated with one seed only; candidate three seeds.",
+    "Seed 1337 branched from internal scratch-trained stage 1; source checkpoint hash pending.",
+    "Combined architecture and optimization modifications; cannot isolate all effects.",
+    "PR360 reaches full vocabulary eventually even when forced transition at cooldown is disabled.",
+    "Standalone final CE and final-model zero-shot benchmark outputs pending.",
+    "Full training-stream hashes, environment, GPU-hour ledger, peak memory, hardware authorization and course artifact upload require verification."
+  ]
+}
