@@ -442,7 +442,7 @@ and completion status.
 
 This project builds on the original
 [MiniPLE Challenge](https://github.com/spindro/miniple-challenge)
-by the course instructor.
+by Prof. Indro Spinelli.
 
 The original assignment documentation remains available:
 
