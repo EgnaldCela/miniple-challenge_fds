@@ -258,6 +258,48 @@ substantial degradation relative to the reproduced baseline.
 Pilot results and unsuccessful experiments are retained as part
 of the experimental evidence.
 
+
+## Experimental figures
+
+### Validation cross-entropy
+
+![Validation CE across three seeds](results/figures/report_plot.png)
+
+Full-vocabulary validation CE across the reproduced A100 baseline
+and three independent seeds of our final configuration.
+
+### Architectural progression
+
+![Architectural progression](results/figures/conclusion_experiment_progress.png)
+
+<details>
+<summary>Additional experimental figures</summary>
+
+### Training objectives
+
+![Training objectives](results/figures/training_objectives.png)
+
+### Optimization ablations
+
+![Optimization ablations](results/figures/early_experiments_cooldown_zoom.png)
+
+### Middle-stack looping
+
+![Looping comparison](results/figures/first_looping_comparison.png)
+
+</details>
+
+## Trained model
+
+The final seed-1337 checkpoint is available through
+[GitHub Releases](https://github.com/EgnaldCela/miniple-challenge_fds/releases/tag/v1.0.0).
+
+- [Download checkpoint](https://github.com/EgnaldCela/miniple-challenge_fds/releases/download/v1.0.0/final_l3_mix.pt)
+- Validation CE: 2.951808
+- Training tokens: 2,999,910,400
+- Parameters: 152,064,152
+- [Checkpoint SHA256 hashes](results/checkpoints/a14_sha256.txt)
+
 ## Reproducibility
 
 ### Installation and data preparation
